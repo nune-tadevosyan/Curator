@@ -39,11 +39,15 @@ Example:
     )
 """
 
+import dataclasses
+import math
 import os
 import warnings
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+import numpy as np
 import torch
 import torchaudio
 from loguru import logger
@@ -51,6 +55,8 @@ from silero_vad import get_speech_timestamps, load_silero_vad
 
 from nemo_curator.backends.base import WorkerMetadata
 from nemo_curator.stages.audio.common import ensure_waveform_2d, load_audio_file
+from nemo_curator.stages.audio.segmentation.longform_cuts import SPEECH, LongformCutConfig, plan_longform_cuts
+from nemo_curator.stages.audio.segmentation.sentence_chunking import Costs, plan_sentence_chunks
 from nemo_curator.stages.base import ProcessingStage
 from nemo_curator.stages.resources import Resources
 from nemo_curator.tasks import AudioTask
@@ -62,6 +68,9 @@ except ImportError:
 
 SILERO_SUPPORTED_RATES = {8000, 16000, 32000, 48000, 64000, 96000}
 SILERO_TARGET_RATE = 16000
+_SILERO_FRAME_SEC = 0.032  # Silero scores 512 samples at 16 kHz (256 at 8 kHz) per frame
+# With an empty diarization, the share of frames the VAD must call speech to keep every stretch.
+_NO_DIARIZATION_SPEECH_FRACTION = 0.05
 
 
 class _PrecomputedProbabilityModel:
@@ -76,6 +85,53 @@ class _PrecomputedProbabilityModel:
         probability = self.probabilities[self.index]
         self.index += 1
         return probability.reshape(1, 1)
+
+
+def merge_speech_segments(
+    segments: list[dict[str, float]],
+    max_duration_sec: float,
+    pause_tiers_sec: Sequence[float] = (),
+    min_duration_sec: float = 0.0,
+    pause_padding_sec: float = 0.0,
+) -> list[dict[str, float]]:
+    """Merge consecutive speech segments into chunks of at most ``max_duration_sec``.
+
+    Each chunk starts at a segment start and takes as many following segments as fit in
+    ``max_duration_sec`` (first start to last end, pauses included). Boundaries are never
+    moved, so chunks are only ever cut in the silences the VAD already found. A single
+    segment longer than ``max_duration_sec`` is kept as is.
+
+    ``pause_tiers_sec`` makes the cut prefer long pauses: for each threshold in order, the
+    chunk ends at the last pause of at least that length that still leaves the chunk
+    ``min_duration_sec`` or longer; the first threshold with such a pause wins. With no
+    threshold met (or no tiers) the chunk is simply filled up to the limit.
+
+    A pause is the gap between two segments plus ``pause_padding_sec``: pass the padding
+    the VAD added around speech (twice ``speech_pad_ms``) so the tiers are real silence.
+    """
+    merged: list[dict[str, float]] = []
+    first, count = 0, len(segments)
+    while first < count:
+        start = segments[first]["start"]
+        last = first
+        while last + 1 < count and segments[last + 1]["end"] - start <= max_duration_sec:
+            last += 1
+        cut = last
+        if last < count - 1:
+            for threshold in pause_tiers_sec:
+                candidates = (
+                    index
+                    for index in range(last, first - 1, -1)
+                    if segments[index]["end"] - start >= min_duration_sec
+                    and segments[index + 1]["start"] - segments[index]["end"] + pause_padding_sec >= threshold
+                )
+                picked = next(candidates, None)
+                if picked is not None:
+                    cut = picked
+                    break
+        merged.append({"start": start, "end": segments[cut]["end"]})
+        first = cut + 1
+    return merged
 
 
 @dataclass
@@ -95,6 +151,41 @@ class VADSegmentationStage(ProcessingStage[AudioTask, AudioTask]):
         max_duration_sec: Maximum segment duration in seconds.
         threshold: Voice activity detection threshold (0.0-1.0).
         speech_pad_ms: Padding in ms to add before/after speech segments.
+        merge_max_duration_sec: When set, consecutive speech segments are merged into
+            chunks of at most this many seconds (see ``merge_speech_segments``). Use it
+            to get long chunks that are cut only at silences of ``min_interval_ms`` or
+            more. ``None`` (default) keeps one output per detected segment.
+        merge_pause_tiers_sec: Silence lengths in seconds, longest first, that a merged
+            chunk should preferably end at (e.g. ``(3, 2, 1.5, 1)``). Needs a small
+            ``min_interval_ms`` so the VAD reports the short pauses to choose from.
+        merge_min_duration_sec: Shortest chunk a pause tier may produce.
+        sentence_max_duration_sec: When set, speech segments are grouped into chunks of at
+            most this many seconds that end where a sentence ends (see
+            ``sentence_chunking``). Needs the timed words of the whole recording in
+            ``task.data[words_key]``: run ``WordTimestampsStage`` before this stage. Use a
+            small ``min_interval_ms`` (e.g. 200) so every pause is a possible cut. Each
+            output gets ``cut_kind``, ``cut_pause`` and ``chunk_asr_text``. Cannot be
+            combined with ``merge_max_duration_sec``.
+        sentence_min_word_gap_sec: Smallest gap between two words for a cut after a
+            sentence end where the VAD found no silence.
+        sentence_in_speech_cost: Cost of such a cut; negative: cut only in VAD silences.
+        words_key: Task data key holding ``[word, start, end]`` triples.
+        planner_max_duration_sec: When set, chunks are planned from the Silero frame
+            probabilities and the speaker diarization of the whole recording (see
+            ``longform_cuts``), for recordings whose language has no word-timestamp model:
+            cuts go into pauses where the diarizer hears nobody, chunks are at most this
+            many seconds, and stretches of 10 s or more without speech are left out. The
+            chunks tile the rest of the recording, so they keep the pauses between
+            utterances. Needs ``task.data[diar_segments_key]``: run
+            ``InferenceSortformerStage`` before this stage. ``min_interval_ms``,
+            ``min_duration_sec``, ``max_duration_sec`` and ``speech_pad_ms`` are not used.
+            Cannot be combined with the other two chunking rules or the TensorRT backend.
+        planner_target_duration_sec: Chunk length the planner aims for; default 0.8 of
+            ``planner_max_duration_sec``.
+        planner_min_duration_sec: Shortest chunk where the audio allows; default 0.4 of
+            ``planner_max_duration_sec``.
+        diar_segments_key: Task data key holding the diarization segments (dicts with
+            ``start``, ``end``, ``speaker``).
         backend: Silero inference backend. ``"torch"`` uses TorchScript,
             ``"onnx"`` uses Silero's official ONNX Runtime wrapper, and
             ``"tensorrt"`` uses a persistent TensorRT engine on CUDA.
@@ -118,6 +209,17 @@ class VADSegmentationStage(ProcessingStage[AudioTask, AudioTask]):
     max_duration_sec: float = 60.0
     threshold: float = 0.5
     speech_pad_ms: int = 300
+    merge_max_duration_sec: float | None = None
+    merge_pause_tiers_sec: tuple[float, ...] = ()
+    merge_min_duration_sec: float = 0.0
+    sentence_max_duration_sec: float | None = None
+    sentence_min_word_gap_sec: float = 0.16
+    sentence_in_speech_cost: float = Costs.in_speech
+    words_key: str = "word_timestamps"
+    planner_max_duration_sec: float | None = None
+    planner_target_duration_sec: float | None = None
+    planner_min_duration_sec: float | None = None
+    diar_segments_key: str = "diar_segments"
     backend: Literal["torch", "onnx", "tensorrt"] = "torch"
     tensorrt_engine_path: str | None = None
     waveform_key: str = "waveform"
@@ -141,6 +243,42 @@ class VADSegmentationStage(ProcessingStage[AudioTask, AudioTask]):
         if self.backend == "tensorrt" and not self.tensorrt_engine_path:
             msg = "tensorrt_engine_path is required for the Silero TensorRT backend"
             raise ValueError(msg)
+        if self.merge_max_duration_sec is not None and self.merge_max_duration_sec <= 0:
+            msg = f"merge_max_duration_sec must be positive, got {self.merge_max_duration_sec}"
+            raise ValueError(msg)
+        self.merge_pause_tiers_sec = tuple(self.merge_pause_tiers_sec or ())
+        if self.merge_pause_tiers_sec and self.merge_max_duration_sec is None:
+            msg = "merge_pause_tiers_sec requires merge_max_duration_sec"
+            raise ValueError(msg)
+        if list(self.merge_pause_tiers_sec) != sorted(self.merge_pause_tiers_sec, reverse=True):
+            msg = f"merge_pause_tiers_sec must be ordered longest first, got {self.merge_pause_tiers_sec}"
+            raise ValueError(msg)
+        if self.sentence_max_duration_sec is not None:
+            if self.sentence_max_duration_sec <= 0:
+                msg = f"sentence_max_duration_sec must be positive, got {self.sentence_max_duration_sec}"
+                raise ValueError(msg)
+            if self.merge_max_duration_sec is not None:
+                msg = "sentence_max_duration_sec and merge_max_duration_sec are two chunking rules; set one"
+                raise ValueError(msg)
+        self._planner_config = None
+        if self.planner_max_duration_sec is not None:
+            if self.merge_max_duration_sec is not None or self.sentence_max_duration_sec is not None:
+                msg = (
+                    "planner_max_duration_sec, sentence_max_duration_sec and merge_max_duration_sec "
+                    "are three chunking rules; set one"
+                )
+                raise ValueError(msg)
+            if self.backend == "tensorrt":
+                msg = "planner_max_duration_sec is not supported with the Silero TensorRT backend"
+                raise ValueError(msg)
+            longest = self.planner_max_duration_sec
+            self._planner_config = LongformCutConfig(
+                target_sec=self.planner_target_duration_sec or 0.8 * longest,
+                min_sec=self.planner_min_duration_sec or 0.4 * longest,
+                max_sec=longest,
+                merge_below_sec=0.0,
+            )
+            self._planner_config.validate()
         self._vad_model = None
         self._device = None
 
@@ -239,6 +377,7 @@ class VADSegmentationStage(ProcessingStage[AudioTask, AudioTask]):
             not in (
                 self.waveform_key,
                 self.sample_rate_key,
+                self.words_key,
                 "start_ms",
                 "end_ms",
                 "segment_num",
@@ -258,6 +397,11 @@ class VADSegmentationStage(ProcessingStage[AudioTask, AudioTask]):
                 "original_file": item.get("original_file", item.get("audio_filepath", "unknown")),
             }
         )
+
+        if "cut_kind" in segment:
+            segment_data["cut_kind"] = segment["cut_kind"]
+            segment_data["cut_pause"] = segment["cut_pause"]
+            segment_data["chunk_asr_text"] = segment["text"]
 
         diar_segments = item.get("diar_segments")
         if diar_segments is not None:
@@ -300,7 +444,59 @@ class VADSegmentationStage(ProcessingStage[AudioTask, AudioTask]):
         """
         task.data["read_error"] = True
         task.data.pop(self.waveform_key, None)
+        task.data.pop(self.words_key, None)
         return task
+
+    def _require_words(self, task: AudioTask) -> None:
+        """Fail the run, rather than mark the recording unreadable, when the word stage was left out."""
+        if self.sentence_max_duration_sec is not None and self.words_key not in task.data:
+            msg = (
+                f"sentence_max_duration_sec is set but task {task.task_id} has no '{self.words_key}': "
+                "run WordTimestampsStage before VADSegmentationStage"
+            )
+            raise ValueError(msg)
+
+    def _require_diarization(self, task: AudioTask) -> None:
+        """Fail the run, rather than mark the recording unreadable, when the diarization stage was left out."""
+        if self._planner_config is not None and task.data.get(self.diar_segments_key) is None:
+            msg = (
+                f"planner_max_duration_sec is set but task {task.task_id} has no '{self.diar_segments_key}': "
+                "run InferenceSortformerStage before VADSegmentationStage"
+            )
+            raise ValueError(msg)
+
+    def _frame_probabilities(self, vad_waveform: torch.Tensor, vad_sample_rate: int) -> np.ndarray:
+        """Silero speech probability per 32 ms frame of one mono recording."""
+        model = self._vad_model
+        with torch.inference_mode():
+            model.reset_states()
+            if hasattr(model, "audio_forward"):
+                probabilities = model.audio_forward(vad_waveform.unsqueeze(0), vad_sample_rate).squeeze(0)
+            else:
+                window = int(vad_sample_rate * _SILERO_FRAME_SEC)
+                frames = vad_waveform[: vad_waveform.shape[-1] // window * window].view(-1, window)
+                probabilities = torch.tensor([float(model(frame, vad_sample_rate)) for frame in frames])
+            model.reset_states()
+        return probabilities.float().cpu().numpy()
+
+    def _plan_with_diarization(
+        self, task: AudioTask, waveform: torch.Tensor, sample_rate: int
+    ) -> list[dict[str, float]]:
+        """Speech chunks of one recording from its frame probabilities and its diarization."""
+        vad_waveform, vad_sample_rate = self._prepare_vad_waveform(waveform, sample_rate)
+        probabilities = self._frame_probabilities(vad_waveform, vad_sample_rate)
+        diarization = [
+            (float(segment["start"]), float(segment["end"]), str(segment.get("speaker", "")))
+            for segment in task.data[self.diar_segments_key]
+        ]
+        config = self._planner_config
+        heard = float(np.mean(probabilities >= config.vad_onset)) if len(probabilities) else 0.0
+        if not diarization and heard > _NO_DIARIZATION_SPEECH_FRACTION:
+            # The diarizer heard nobody but the VAD hears speech: keep everything rather than skip it.
+            config = dataclasses.replace(config, skip_min_sec=math.inf)
+        duration = waveform.shape[-1] / sample_rate
+        chunks = plan_longform_cuts(probabilities, _SILERO_FRAME_SEC, diarization, duration, config)
+        return [{"start": chunk.start, "end": chunk.end} for chunk in chunks if chunk.kind == SPEECH]
 
     def _emit_segments(
         self,
@@ -310,6 +506,24 @@ class VADSegmentationStage(ProcessingStage[AudioTask, AudioTask]):
         segments: list[dict[str, float]],
     ) -> AudioTask | list[AudioTask]:
         """Create fan-out tasks from timestamps shared by every inference backend."""
+        if self.merge_max_duration_sec is not None:
+            segments = merge_speech_segments(
+                segments,
+                self.merge_max_duration_sec,
+                pause_tiers_sec=self.merge_pause_tiers_sec,
+                min_duration_sec=self.merge_min_duration_sec,
+                pause_padding_sec=2 * self.speech_pad_ms / 1000,
+            )
+        elif self.sentence_max_duration_sec is not None and segments:
+            segments = plan_sentence_chunks(
+                segments,
+                task.data[self.words_key],
+                self.sentence_max_duration_sec,
+                pause_padding=2 * self.speech_pad_ms / 1000,
+                costs=Costs(in_speech=self.sentence_in_speech_cost),
+                min_word_gap=self.sentence_min_word_gap_sec,
+            )
+        task.data.pop(self.words_key, None)
         if not segments:
             logger.warning("No speech segments detected by VAD")
             if self.nested:
@@ -370,13 +584,18 @@ class VADSegmentationStage(ProcessingStage[AudioTask, AudioTask]):
         if task.data.get("read_error"):
             return [self._as_read_error(task)]
 
+        self._require_words(task)
+        self._require_diarization(task)
         audio_result = self._resolve_audio(task.data)
         if audio_result is None:
             return []
         waveform, sample_rate = audio_result
 
         try:
-            segments = self._get_vad_segments(waveform, sample_rate)
+            if self._planner_config is not None:
+                segments = self._plan_with_diarization(task, waveform, sample_rate)
+            else:
+                segments = self._get_vad_segments(waveform, sample_rate)
             return self._emit_segments(task, waveform, sample_rate, segments)
         except Exception as e:  # noqa: BLE001
             # A crash here (e.g. a corrupt/degenerate waveform) must not silently drop
@@ -399,6 +618,7 @@ class VADSegmentationStage(ProcessingStage[AudioTask, AudioTask]):
             if task.data.get("read_error"):
                 results_by_index[index] = [self._as_read_error(task)]
                 continue
+            self._require_words(task)
             try:
                 audio_result = self._resolve_audio(task.data)
                 if audio_result is None:

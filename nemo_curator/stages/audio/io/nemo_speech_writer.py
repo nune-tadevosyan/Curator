@@ -437,6 +437,7 @@ class NeMoSpeechWriterStage(ProcessingStage[AudioTask, FileGroupTask]):
             "corpus",
             "shard_id",
             "diar_segments",
+            "word_timestamps",
             "session_name",
             "segment_num",
             "vad_empty",

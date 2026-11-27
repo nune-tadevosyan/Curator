@@ -110,3 +110,67 @@ def test_indic_lid_pipeline_wiring() -> None:
 def test_invalid_stage_controls(extra: tuple[str, ...], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         _MODULE._build_stages(_parse(*extra), None)
+
+
+_BOTH_RULES = (
+    "--longform_chunking", "auto",
+    "--vad_sentence_max_duration_sec", "40",
+    "--word_timestamps_model", "parakeet.nemo",
+    "--vad_planner_max_duration_sec", "40",
+    "--sortformer_model", "sortformer.nemo",
+)  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("languages", "expected"),
+    [(["en"], "sentence"), (["pt-BR"], "sentence"), (["es", "de"], "sentence"), (["hi"], "vad_sortformer")],
+)
+def test_longform_chunking_auto_picks_the_rule_by_language(languages: list[str], expected: str) -> None:
+    args = _parse(*_BOTH_RULES)
+
+    assert _MODULE.resolve_longform_chunking(args, languages) == expected
+    if expected == "sentence":
+        assert args.word_timestamps_model == "parakeet.nemo"
+        assert args.vad_sentence_max_duration_sec == 40.0
+        assert args.sortformer_model is None
+        assert args.vad_planner_max_duration_sec is None
+    else:
+        assert args.sortformer_model == "sortformer.nemo"
+        assert args.vad_planner_max_duration_sec == 40.0
+        assert args.word_timestamps_model is None
+        assert args.vad_sentence_max_duration_sec is None
+
+
+def test_longform_chunking_auto_builds_only_the_stages_of_the_chosen_rule() -> None:
+    from nemo_curator.stages.audio.inference.word_timestamps import WordTimestampsStage
+
+    stages = _MODULE._build_stages(_parse(*_BOTH_RULES), ["en"])
+    assert any(isinstance(stage, WordTimestampsStage) for stage in stages)
+    assert not any(isinstance(stage, InferenceSortformerStage) for stage in stages)
+    vad = next(stage for stage in stages if isinstance(stage, VADSegmentationStage))
+    assert vad.sentence_max_duration_sec == 40.0
+    assert vad.planner_max_duration_sec is None
+
+    stages = _MODULE._build_stages(_parse(*_BOTH_RULES), ["hi"])
+    assert not any(isinstance(stage, WordTimestampsStage) for stage in stages)
+    assert any(isinstance(stage, InferenceSortformerStage) for stage in stages)
+    vad = next(stage for stage in stages if isinstance(stage, VADSegmentationStage))
+    assert vad.planner_max_duration_sec == 40.0
+    assert vad.sentence_max_duration_sec is None
+
+
+def test_longform_chunking_rejects_what_it_cannot_decide() -> None:
+    with pytest.raises(ValueError, match="needs --language"):
+        _MODULE.resolve_longform_chunking(_parse(*_BOTH_RULES), None)
+    with pytest.raises(ValueError, match="run them separately"):
+        _MODULE.resolve_longform_chunking(_parse(*_BOTH_RULES), ["en", "hi"])
+    with pytest.raises(ValueError, match="needs --vad_planner_max_duration_sec"):
+        _MODULE.resolve_longform_chunking(
+            _parse("--longform_chunking", "vad_sortformer", "--sortformer_model", "sortformer.nemo"), ["hi"]
+        )
+
+
+def test_longform_chunking_unset_changes_nothing() -> None:
+    args = _parse("--sortformer_model", "sortformer.nemo")
+    assert _MODULE.resolve_longform_chunking(args, ["hi"]) is None
+    assert args.sortformer_model == "sortformer.nemo"

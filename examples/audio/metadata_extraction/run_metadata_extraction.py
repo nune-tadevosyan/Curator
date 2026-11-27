@@ -54,6 +54,7 @@ from nemo_curator.pipeline import Pipeline
 from nemo_curator.stages.audio.inference.ambernet_langid import AmberNetLangIDStage
 from nemo_curator.stages.audio.inference.sed import SEDInferenceStage
 from nemo_curator.stages.audio.inference.sortformer import InferenceSortformerStage
+from nemo_curator.stages.audio.inference.word_timestamps import PARAKEET_TDT_V3_LANGUAGES, WordTimestampsStage
 from nemo_curator.stages.audio.io.nemo_speech_reader import NeMoSpeechAudioReader
 from nemo_curator.stages.audio.io.nemo_speech_writer import NeMoSpeechWriterStage
 from nemo_curator.stages.audio.postprocessing.sed_postprocessing import SEDPostprocessingStage
@@ -153,6 +154,79 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=500,
         help="Minimum silence gap (ms) between speech segments — higher values merge more, reducing short segments.",
+    )
+    vad.add_argument(
+        "--vad_merge_max_duration_sec",
+        type=float,
+        default=None,
+        help="Merge consecutive VAD segments into chunks of at most this many seconds, cutting only "
+        "at the silences VAD found (>= --min_interval_ms). Unset keeps one clip per VAD segment.",
+    )
+    vad.add_argument(
+        "--vad_merge_pause_tiers_sec",
+        type=float,
+        nargs="+",
+        default=[],
+        help="With --vad_merge_max_duration_sec: silence lengths (seconds, longest first) a chunk should "
+        "preferably end at, e.g. '3 2.5 2 1.5 1'. Use a small --min_interval_ms (e.g. 200) with it.",
+    )
+    vad.add_argument(
+        "--vad_merge_min_duration_sec",
+        type=float,
+        default=0.0,
+        help="Shortest chunk a --vad_merge_pause_tiers_sec cut may produce.",
+    )
+    vad.add_argument(
+        "--vad_sentence_max_duration_sec",
+        type=float,
+        default=None,
+        help="Group VAD segments into chunks of at most this many seconds that end where a sentence ends: "
+        "in a VAD silence after a sentence end where there is one, otherwise between two sentences. "
+        "Needs --word_timestamps_model; use a small --min_interval_ms (e.g. 200) with it.",
+    )
+    vad.add_argument(
+        "--vad_sentence_min_word_gap_sec",
+        type=float,
+        default=0.16,
+        help="With --vad_sentence_max_duration_sec: smallest gap between two words for a cut after a "
+        "sentence end where VAD found no silence.",
+    )
+    vad.add_argument(
+        "--vad_sentence_in_speech_cost",
+        type=float,
+        default=3.0,
+        help="With --vad_sentence_max_duration_sec: cost of a cut after a sentence end where VAD found no "
+        "silence (a clause end in a silence costs 5, a cut inside a phrase 20). Negative: cut only in VAD silences.",
+    )
+    vad.add_argument(
+        "--vad_planner_max_duration_sec",
+        type=float,
+        default=None,
+        help="Plan chunks of at most this many seconds from the VAD frame probabilities and the speaker "
+        "diarization: cuts go into pauses where the diarizer hears nobody. Needs --sortformer_model. "
+        "For languages the word-timestamp model does not cover.",
+    )
+    vad.add_argument(
+        "--vad_planner_target_duration_sec",
+        type=float,
+        default=None,
+        help="With --vad_planner_max_duration_sec: chunk length to aim for (default 0.8 of the maximum).",
+    )
+    vad.add_argument(
+        "--vad_planner_min_duration_sec",
+        type=float,
+        default=None,
+        help="With --vad_planner_max_duration_sec: shortest chunk where the audio allows (default 0.4 of the maximum).",
+    )
+    vad.add_argument(
+        "--longform_chunking",
+        choices=["auto", "sentence", "vad_sortformer"],
+        default=None,
+        help="Pick one chunking rule for long recordings and drop the stages the other one needs. "
+        "'sentence': word timestamps + VAD, chunks end at sentence ends (--vad_sentence_max_duration_sec, "
+        "--word_timestamps_model). 'vad_sortformer': VAD + diarization (--vad_planner_max_duration_sec, "
+        "--sortformer_model). 'auto': 'sentence' when every --language is in --word_timestamps_languages, "
+        "otherwise 'vad_sortformer'; pass the options of both rules. Unset: the options are used as given.",
     )
     vad.add_argument(
         "--vad_backend",
@@ -274,6 +348,36 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Whisper encoder TensorRT plan from scripts/build_whisper_encoder_tensorrt_engine.py.",
     )
 
+    words = ap.add_argument_group("Word timestamps (for --vad_sentence_max_duration_sec)")
+    words.add_argument(
+        "--word_timestamps_model",
+        type=str,
+        default=None,
+        help="Local .nemo path or pretrained name of an ASR model that writes punctuation, e.g. "
+        "nvidia/parakeet-tdt-0.6b-v3. Enables a pass over each whole recording (NeMo planned chunking, "
+        "needs a NeMo with Speech PR #16656) that gives the VAD stage timed words.",
+    )
+    words.add_argument(
+        "--word_timestamps_languages",
+        type=str,
+        nargs="+",
+        default=list(PARAKEET_TDT_V3_LANGUAGES),
+        help="Language codes --word_timestamps_model transcribes with punctuation; --longform_chunking auto "
+        "uses sentence-end chunking for these only. Default: the 25 languages of nvidia/parakeet-tdt-0.6b-v3.",
+    )
+    words.add_argument("--word_timestamps_batch_size", type=int, default=32, help="30 s windows per forward pass.")
+    words.add_argument(
+        "--word_timestamps_batch_window", type=int, default=4, help="Recordings supplied to each stage call."
+    )
+    words.add_argument("--word_timestamps_gpu_memory_gb", type=float, default=8.0, help="GPU memory for the stage.")
+    words.add_argument(
+        "--word_timestamps_gpus",
+        type=float,
+        default=None,
+        help="GPUs per actor (e.g. 1.0 for one full GPU). Overrides --word_timestamps_gpu_memory_gb.",
+    )
+    words.add_argument("--word_timestamps_num_workers", type=int, default=None, help="Fixed actor count.")
+
     diar = ap.add_argument_group("Speaker Diarization (Sortformer)")
     diar.add_argument(
         "--sortformer_model",
@@ -380,7 +484,54 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def resolve_longform_chunking(args: argparse.Namespace, languages: list[str] | None) -> str | None:
+    """Apply ``--longform_chunking``: choose the rule and clear the options of the other one.
+
+    Returns ``"sentence"``, ``"vad_sortformer"`` or ``None`` (option unset, nothing changed).
+    """
+    rule = args.longform_chunking
+    if rule is None:
+        return None
+    if rule == "auto":
+        if not languages:
+            msg = "--longform_chunking auto needs --language to choose the rule"
+            raise ValueError(msg)
+        covered = {code.lower() for code in args.word_timestamps_languages}
+        # "pt-BR" and "pt_br" count as "pt".
+        in_model = [lang.lower().replace("_", "-").split("-")[0] in covered for lang in languages]
+        if all(in_model):
+            rule = "sentence"
+        elif not any(in_model):
+            rule = "vad_sortformer"
+        else:
+            msg = (
+                f"--longform_chunking auto: only some of {languages} are covered by the word-timestamp model; "
+                "run them separately"
+            )
+            raise ValueError(msg)
+    if rule == "sentence":
+        if args.vad_sentence_max_duration_sec is None or not args.word_timestamps_model:
+            msg = "sentence-end chunking needs --vad_sentence_max_duration_sec and --word_timestamps_model"
+            raise ValueError(msg)
+        args.vad_planner_max_duration_sec = None
+        args.sortformer_model = None
+        args.sortformer_tensorrt_engine = None
+    else:
+        if args.vad_planner_max_duration_sec is None or not (args.sortformer_model or args.sortformer_tensorrt_engine):
+            msg = "VAD + Sortformer chunking needs --vad_planner_max_duration_sec and --sortformer_model"
+            raise ValueError(msg)
+        args.vad_sentence_max_duration_sec = None
+        args.word_timestamps_model = None
+    return rule
+
+
 def _build_stages(args: argparse.Namespace, language_filter: list[str] | None) -> list:
+    rule = resolve_longform_chunking(args, language_filter)
+    if rule:
+        logger.info(f"Long-form chunking rule for {language_filter or 'all languages'}: {rule}")
+    if args.vad_planner_max_duration_sec is not None and not (args.sortformer_model or args.sortformer_tensorrt_engine):
+        msg = "--vad_planner_max_duration_sec requires --sortformer_model"
+        raise ValueError(msg)
     corpus_filter = [args.corpus] if args.corpus else None
     vad_resources = Resources(cpus=1.0)
     if args.vad_backend == "tensorrt":
@@ -441,6 +592,29 @@ def _build_stages(args: argparse.Namespace, language_filter: list[str] | None) -
             )
         )
 
+    if args.vad_sentence_max_duration_sec is not None and not args.word_timestamps_model:
+        msg = "--vad_sentence_max_duration_sec requires --word_timestamps_model"
+        raise ValueError(msg)
+    if args.word_timestamps_model:
+        if args.word_timestamps_gpus is not None:
+            word_resources = Resources(gpus=args.word_timestamps_gpus)
+        else:
+            word_resources = Resources(cpus=1.0, gpu_memory_gb=args.word_timestamps_gpu_memory_gb)
+        stages.append(
+            WordTimestampsStage(
+                model_name=args.word_timestamps_model,
+                inference_batch_size=args.word_timestamps_batch_size,
+                batch_size=args.word_timestamps_batch_window,
+                num_workers_override=(
+                    args.word_timestamps_num_workers
+                    if args.word_timestamps_num_workers is not None and args.word_timestamps_num_workers > 0
+                    else None
+                ),
+                resources=word_resources,
+                filepath_key="resampled_audio_filepath" if args.resampled_output_dir else "audio_filepath",
+            )
+        )
+
     stages.append(
         VADSegmentationStage(
             threshold=args.vad_threshold,
@@ -448,6 +622,15 @@ def _build_stages(args: argparse.Namespace, language_filter: list[str] | None) -
             min_duration_sec=args.min_duration_sec,
             max_duration_sec=args.max_duration_sec,
             speech_pad_ms=args.speech_pad_ms,
+            merge_max_duration_sec=args.vad_merge_max_duration_sec,
+            merge_pause_tiers_sec=tuple(args.vad_merge_pause_tiers_sec),
+            merge_min_duration_sec=args.vad_merge_min_duration_sec,
+            sentence_max_duration_sec=args.vad_sentence_max_duration_sec,
+            sentence_min_word_gap_sec=args.vad_sentence_min_word_gap_sec,
+            sentence_in_speech_cost=args.vad_sentence_in_speech_cost,
+            planner_max_duration_sec=args.vad_planner_max_duration_sec,
+            planner_target_duration_sec=args.vad_planner_target_duration_sec,
+            planner_min_duration_sec=args.vad_planner_min_duration_sec,
             backend=args.vad_backend,
             tensorrt_engine_path=args.vad_tensorrt_engine,
             batch_size=args.vad_batch_size,
