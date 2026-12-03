@@ -34,7 +34,13 @@ _TARGET_SR = 16000
 
 
 class FasterWhisperASR(ModelInterface):
-    """Batched-style API over sequential faster-whisper ``transcribe`` calls."""
+    """Batched-style API over sequential faster-whisper ``transcribe`` calls.
+
+    ``without_timestamps`` defaults to False. Whisper decodes 30 s windows; with timestamps
+    each next window starts where the last complete segment ended. Without them faster-whisper
+    jumps a fixed 30 s, so whatever the model had not finished writing in the first window
+    is lost. On real 40 s chunks that lost from one word to a whole sentence at the 30 s mark.
+    """
 
     def __init__(
         self,
@@ -43,7 +49,7 @@ class FasterWhisperASR(ModelInterface):
         compute_type: str = "float16",
         beam_size: int = 5,
         vad_filter: bool = True,
-        without_timestamps: bool = True,
+        without_timestamps: bool = False,
     ):
         self.model_size_or_path = model_size_or_path
         self.device = device
