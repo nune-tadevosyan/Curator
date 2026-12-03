@@ -169,6 +169,8 @@ class VADSegmentationStage(ProcessingStage[AudioTask, AudioTask]):
         sentence_min_word_gap_sec: Smallest gap between two words for a cut after a
             sentence end where the VAD found no silence.
         sentence_in_speech_cost: Cost of such a cut; negative: cut only in VAD silences.
+        sentence_language: Language code of the recordings, for sentence-end marks specific
+            to one language (Greek ``;``, Armenian ``:``). ``None``: shared marks only.
         words_key: Task data key holding ``[word, start, end]`` triples.
         planner_max_duration_sec: When set, chunks are planned from the Silero frame
             probabilities and the speaker diarization of the whole recording (see
@@ -215,6 +217,7 @@ class VADSegmentationStage(ProcessingStage[AudioTask, AudioTask]):
     sentence_max_duration_sec: float | None = None
     sentence_min_word_gap_sec: float = 0.16
     sentence_in_speech_cost: float = Costs.in_speech
+    sentence_language: str | None = None
     words_key: str = "word_timestamps"
     planner_max_duration_sec: float | None = None
     planner_target_duration_sec: float | None = None
@@ -522,6 +525,7 @@ class VADSegmentationStage(ProcessingStage[AudioTask, AudioTask]):
                 pause_padding=2 * self.speech_pad_ms / 1000,
                 costs=Costs(in_speech=self.sentence_in_speech_cost),
                 min_word_gap=self.sentence_min_word_gap_sec,
+                language=self.sentence_language,
             )
         task.data.pop(self.words_key, None)
         if not segments:

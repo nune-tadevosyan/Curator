@@ -53,8 +53,37 @@ KIND_PHRASE = "phrase"
 KIND_WORD = "word"
 KIND_END = "end"  # the last chunk of a recording: nothing is cut
 
-_SENTENCE_END = ".?!…。？！"
-_CLAUSE_END = ",;:—–-،、，；："
+# Marks that end a sentence or a clause, for every language at once: one mark never means two
+# different things across scripts, with the exceptions listed in the per-language tables below.
+_SENTENCE_END = (
+    ".?!\u2026\u203c\u203d\u2047\u2048\u2049"  # . ? ! ellipsis and the double/mixed ?! marks
+    "\u3002\uff0e\uff61\uff1f\uff01"  # Chinese, Japanese: ideographic and full-width . ? !
+    "\u0964\u0965"  # Devanagari, Bengali and other Indic scripts: danda, double danda
+    "\u061f\u06d4"  # Arabic question mark, Urdu full stop
+    "\u0589"  # Armenian full stop
+    "\u037e"  # Greek question mark (the dedicated code point; see "el" below for ";")
+    "\u17d4\u17d5"  # Khmer khan, bariyoosan
+    "\u104b"  # Burmese section mark (full stop)
+    "\u0f0e"  # Tibetan double shad
+    "\u1362\u1367\u1368"  # Ethiopic full stop, question mark, paragraph separator
+)
+_CLAUSE_END = (
+    ",;:\u2014\u2013-"  # , ; : and dashes
+    "\u060c\u061b"  # Arabic comma, semicolon
+    "\u3001\uff0c\uff1b\uff1a\uff64"  # Chinese, Japanese commas, semicolon, colon
+    "\u055d"  # Armenian comma
+    "\u00b7\u0387"  # Greek ano teleia
+    "\u104a"  # Burmese comma
+    "\u0f0d"  # Tibetan shad: ends clauses as well as sentences
+    "\u1361\u1363\u1364\u1365\u1366"  # Ethiopic word space, comma, semicolon, colons
+    "\u17d6"  # Khmer colon
+)
+# Marks that end a sentence in one language only. Greek writes its question mark as ";";
+# Armenian text often has ":" in place of its full stop (U+0589).
+_SENTENCE_END_BY_LANGUAGE = {"el": ";", "hy": ":"}
+# Marks inside a word that make it the last word of a sentence: the Armenian question and
+# exclamation marks sit on the stressed vowel, not at the end of the sentence.
+_SENTENCE_MARK_IN_WORD_BY_LANGUAGE = {"hy": "\u055e\u055c"}
 # Closing quotes and brackets that may follow the punctuation mark ("... he said.")
 _CLOSERS = "\"'”’»)]}›"
 _OPENERS = "\"'“‘«([{‹¿¡"
@@ -84,10 +113,21 @@ class Costs:
         return base + self.short_pause * max(0.0, 1.0 - pause / _LONG_PAUSE_SEC)
 
 
-def word_ending(word: str) -> str:
-    """``sentence``, ``clause`` or ``phrase``, from the punctuation the word ends with."""
+def _base_language(language: str | None) -> str:
+    return (language or "").strip().lower().replace("_", "-").split("-")[0]
+
+
+def word_ending(word: str, language: str | None = None) -> str:
+    """``sentence``, ``clause`` or ``phrase``, from the punctuation the word ends with.
+
+    ``language`` (a code such as ``el`` or ``el-GR``) adds the marks that end a sentence in that
+    language only; without it only the marks shared by all languages are used.
+    """
+    lang = _base_language(language)
     stripped = word.rstrip(_CLOSERS)
-    if stripped and stripped[-1] in _SENTENCE_END:
+    if stripped and stripped[-1] in _SENTENCE_END + _SENTENCE_END_BY_LANGUAGE.get(lang, ""):
+        return KIND_SENTENCE
+    if any(char in word for char in _SENTENCE_MARK_IN_WORD_BY_LANGUAGE.get(lang, "")):
         return KIND_SENTENCE
     if stripped and stripped[-1] in _CLAUSE_END:
         return KIND_CLAUSE
@@ -104,7 +144,9 @@ def starts_lowercase(word: str) -> bool:
     return False
 
 
-def classify_gaps(segments: list[tuple[float, float]], words: list[tuple[str, float, float]]) -> list[str]:
+def classify_gaps(
+    segments: list[tuple[float, float]], words: list[tuple[str, float, float]], language: str | None = None
+) -> list[str]:
     """How a cut in each gap between consecutive segments would end the text before it.
 
     The word before a gap is the last one whose midpoint lies before the middle of the gap;
@@ -122,7 +164,7 @@ def classify_gaps(segments: list[tuple[float, float]], words: list[tuple[str, fl
             start < gap_start - _WORD_ACROSS_TOLERANCE_SEC and end > gap_end + _WORD_ACROSS_TOLERANCE_SEC
             for _, start, end in (before_word, next_word)
         )
-        ending = word_ending(before_word[0])
+        ending = word_ending(before_word[0], language)
         if across:
             kinds.append(KIND_WORD)
         elif ending == KIND_SENTENCE and starts_lowercase(next_word[0]):
@@ -134,7 +176,10 @@ def classify_gaps(segments: list[tuple[float, float]], words: list[tuple[str, fl
 
 
 def split_at_sentence_ends(
-    segments: list[tuple[float, float]], words: list[tuple[str, float, float]], min_word_gap: float
+    segments: list[tuple[float, float]],
+    words: list[tuple[str, float, float]],
+    min_word_gap: float,
+    language: str | None = None,
 ) -> tuple[list[tuple[float, float]], dict[float, float]]:
     """Split VAD segments between the last word of a sentence and the first word of the next.
 
@@ -144,7 +189,7 @@ def split_at_sentence_ends(
     splits: dict[float, float] = {}
     for (word, _, end), (next_word, next_start, _) in zip(words, words[1:]):
         gap = next_start - end
-        if gap >= min_word_gap and word_ending(word) == KIND_SENTENCE and not starts_lowercase(next_word):
+        if gap >= min_word_gap and word_ending(word, language) == KIND_SENTENCE and not starts_lowercase(next_word):
             splits[round((end + next_start) / 2, 3)] = next_start - end
     times = sorted(splits)
     pieces: list[tuple[float, float]] = []
@@ -224,6 +269,7 @@ def plan_sentence_chunks(
     pause_padding: float = 0.0,
     costs: Costs = Costs(),
     min_word_gap: float = 0.16,
+    language: str | None = None,
 ) -> list[dict]:
     """Chunks for one recording from its VAD segments and its timed words.
 
@@ -236,6 +282,8 @@ def plan_sentence_chunks(
             pauses are real silence.
         costs: Cut costs.
         min_word_gap: Smallest gap in seconds between two words for a cut without a VAD silence.
+        language: Language code of the recording, for sentence-end marks that are specific to
+            one language (Greek ``;``, Armenian ``:``). ``None``: shared marks only.
 
     Returns:
         Chunks in order, each with ``start``, ``end``, ``cut_kind`` (how the chunk ends:
@@ -247,8 +295,8 @@ def plan_sentence_chunks(
     timed = sorted(((str(w), float(s), float(e)) for w, s, e in words), key=lambda word: word[1] + word[2])
     splits: dict[float, float] = {}
     if timed and costs.in_speech >= 0:
-        pieces, splits = split_at_sentence_ends(pieces, timed, min_word_gap)
-    kinds = classify_gaps(pieces, timed) if timed else [KIND_PHRASE] * (len(pieces) - 1)
+        pieces, splits = split_at_sentence_ends(pieces, timed, min_word_gap, language)
+    kinds = classify_gaps(pieces, timed, language) if timed else [KIND_PHRASE] * (len(pieces) - 1)
     pauses = []
     for index, ((_, gap_start), (gap_end, _)) in enumerate(zip(pieces, pieces[1:])):
         if gap_start == gap_end and gap_start in splits:

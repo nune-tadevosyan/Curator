@@ -628,6 +628,7 @@ def _build_stages(args: argparse.Namespace, language_filter: list[str] | None) -
             sentence_max_duration_sec=args.vad_sentence_max_duration_sec,
             sentence_min_word_gap_sec=args.vad_sentence_min_word_gap_sec,
             sentence_in_speech_cost=args.vad_sentence_in_speech_cost,
+            sentence_language=language_filter[0] if language_filter and len(language_filter) == 1 else None,
             planner_max_duration_sec=args.vad_planner_max_duration_sec,
             planner_target_duration_sec=args.vad_planner_target_duration_sec,
             planner_min_duration_sec=args.vad_planner_min_duration_sec,

@@ -37,6 +37,40 @@ class TestSentenceChunking(unittest.TestCase):
         words[3] = ("the", 30.1, 39.7)  # lowercase after "Etc.": not a sentence end
         self.assertEqual(cs.classify_gaps(self.SEGMENTS, words), ["clause", "sentence", "clause", "phrase", "sentence"])
 
+    def test_sentence_ends_of_other_scripts_are_recognised(self) -> None:
+        for word in (
+            "\u0939\u0948\u0964",  # Hindi, danda
+            "\u0986\u099b\u09c7\u0965",  # Bengali, double danda
+            "\u0647\u0644\u061f",  # Arabic question mark
+            "\u06c1\u06d2\u06d4",  # Urdu full stop
+            "\u0567\u0589",  # Armenian full stop
+            "\u03c4\u03b9\u037e",  # Greek question mark (U+037E)
+            "\u179f\u17bd\u179f\u17d4",  # Khmer khan
+            "\u1015\u102b\u104b",  # Burmese full stop
+            "\u0f56\u0f0e",  # Tibetan double shad
+            "\u1290\u12cd\u1362",  # Ethiopic full stop
+            "\u3067\u3059\u3002",  # Japanese
+            "\u5417\uff1f\u201d",  # Chinese question mark inside a closing quote
+        ):
+            self.assertEqual(cs.word_ending(word), "sentence", word)
+        for word in ("\u0646\u0639\u0645\u060c", "\u1015\u102b\u104a", "\u0f56\u0f0d", "\u0570\u0561\u055d"):
+            self.assertEqual(cs.word_ending(word), "clause", word)
+
+    def test_marks_that_end_a_sentence_in_one_language_only(self) -> None:
+        greek, armenian, question = "\u03c4\u03b9;", "\u0567:", "\u056b\u055e\u0576\u0579"
+        self.assertEqual(cs.word_ending(greek), "clause")
+        self.assertEqual(cs.word_ending(greek, "el"), "sentence")
+        self.assertEqual(cs.word_ending(greek, "el-GR"), "sentence")
+        self.assertEqual(cs.word_ending("so;", "en"), "clause")
+        self.assertEqual(cs.word_ending(armenian), "clause")
+        self.assertEqual(cs.word_ending(armenian, "hy"), "sentence")
+        self.assertEqual(cs.word_ending(question), "phrase")
+        self.assertEqual(cs.word_ending(question, "hy"), "sentence")
+        segments = [{"start": 0.0, "end": 5.0}, {"start": 5.5, "end": 10.0}, {"start": 10.5, "end": 15.0}]
+        words = [[greek, 4.0, 4.9], ["\u039d\u03b1\u03b9", 5.6, 6.0], ["\u03bd\u03b1\u03b9", 9.0, 9.9], ["\u03ba\u03b1\u03b9", 10.6, 11.0]]
+        kinds = [c["cut_kind"] for c in cs.plan_sentence_chunks(segments, words, 6.0, language="el")]
+        self.assertEqual(kinds, ["sentence", "phrase", "end"])
+
     def test_word_timed_across_a_gap_is_the_worst_cut(self) -> None:
         segments = [(0.0, 5.0), (5.3, 10.0)]
         self.assertEqual(cs.classify_gaps(segments, [("end.", 4.0, 4.9), ("Next", 5.4, 6.0)]), ["sentence"])

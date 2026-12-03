@@ -40,6 +40,13 @@ Each chunk row gets `cut_kind` (`sentence`, `clause`, `phrase`, `word`, or `end`
 of a recording), `cut_pause` (silence after the chunk, seconds) and `chunk_asr_text` (the
 word-timestamp model's words in the chunk).
 
+Sentence and clause ends are read from the last character of a word. The list covers the Latin,
+Cyrillic and Greek scripts, Chinese and Japanese (`。？！`), the Indic danda (`।`), Arabic and Urdu
+(`؟`, `۔`), Armenian (`։`), Khmer, Burmese, Tibetan and Ethiopic. Two marks mean a sentence end in
+one language only and are used when a single `--language` is given: `;` in Greek (`el`) and `:` in
+Armenian (`hy`). A language written without sentence-end marks, such as Thai or Lao, gives this rule
+nothing to cut on; use `vad_sortformer` for it.
+
 The NeMo on `PYTHONPATH` must have planned chunking (NeMo Speech PR #16656); the stage fails with a
 clear message otherwise.
 
