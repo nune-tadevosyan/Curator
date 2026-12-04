@@ -65,6 +65,10 @@ class TestSentenceChunking(unittest.TestCase):
         self.assertEqual(cs.word_ending("z.B.", "de-DE"), "phrase")
         self.assertEqual(cs.word_ending("ca.", "vi"), "sentence")
         self.assertEqual(cs.word_ending("Sra.", "es"), "phrase")
+        self.assertEqual(cs.word_ending("prof.", "fr"), "sentence")  # an ordinary word in French
+        for word, language in (("Sig.", "it"), ("np.", "pl"), ("t.ex.", "sv"), ("\u043d\u0430\u043f\u0440.", "ru"), ("\u03ba.", "el"), ("TP.", "vi")):
+            self.assertEqual(cs.word_ending(word, language), "phrase", word)
+            self.assertEqual(cs.word_ending(word, "en"), "sentence", word)
         segments = [(0.0, 5.0), (5.5, 10.0)]
         words = [("Ask", 0.5, 1.0), ("Dr.", 4.0, 4.9), ("Smith.", 5.6, 6.0)]
         self.assertEqual(cs.classify_gaps(segments, words, "en"), ["phrase"])

@@ -86,15 +86,47 @@ _SENTENCE_END_BY_LANGUAGE = {"el": ";", "hy": ":"}
 # exclamation marks sit on the stressed vowel, not at the end of the sentence.
 _SENTENCE_MARK_IN_WORD_BY_LANGUAGE = {"hy": "\u055e\u055c"}
 # Abbreviations written with a full stop that do not end a sentence: the word after them belongs
-# to the same sentence ("Dr. Smith", "z. B. Berlin"). Compared without the final full stop, in
-# lowercase. Only forms that are not also ordinary words: "no." and "etc." do end sentences.
+# to the same sentence ("Dr. Smith", "bzw. Berlin"). Compared without the final full stop, in
+# lowercase. Only titles and forms that are followed by more text, and that are not also an
+# ordinary word of the language: "no.", "etc.", "usw.", Russian "г." do end sentences. Languages
+# that do not write abbreviations with a full stop (Chinese, Japanese, Korean, Hindi, ...) have none.
 _NOT_SENTENCE_END = frozenset(
-    "dr prof mr mrs ms mme mlle st vs e.g i.e".split()
+    "dr mr mrs ms mme mlle st vs e.g i.e".split()
 )
 _NOT_SENTENCE_END_BY_LANGUAGE = {
-    "de": frozenset("nr bzw ca hr fr dipl ing z z.b d.h u.a".split()),
-    "es": frozenset("sr sra srta p.ej".split()),
-    "pt": frozenset("sr sra".split()),
+    code: frozenset(forms.split())
+    for code, forms in {
+        "en": "prof lt sgt capt gen gov sen rev",
+        "de": "prof nr bzw ca hr fr dipl ing sog ggf evtl inkl vgl bspw z z.b d.h u.a",
+        "fr": "m mm mgr p.ex",
+        "es": "prof sr sra srta dra ud uds dña p.ej",
+        "pt": "prof sr sra srta dra exmo p.ex",
+        "it": "prof sig sig.ra sigg dott dott.ssa prof.ssa ing avv geom rag",
+        "nl": "prof dhr mevr mw drs ir ing bijv o.a d.w.z",
+        "sv": "t.ex bl.a d.v.s s.k fr.o.m t.o.m ca nr kl",
+        "da": "f.eks bl.a d.v.s ca nr kl hr",
+        "no": "f.eks bl.a d.v.s ca nr kl",
+        "fi": "esim ns nk",
+        "et": "nt s.t nr pr hr",
+        "lv": "piem t.i",
+        "lt": "prof pvz t.y doc",
+        "pl": "prof np tzw tj mgr inż ul św nr godz",
+        "cs": "prof např tzv tj ing mgr sv ul",
+        "sk": "prof napr tzv t.j ing mgr sv ul",
+        "hu": "prof pl ún kb ifj özv",
+        "ro": "prof dl dna nr str",
+        "hr": "prof npr tzv tj gosp gđa ul br",
+        "sl": "prof npr tj oz t.i",
+        "bg": "напр т.е т.нар ул бул проф",
+        "ru": "т.е т.н ул проф напр св",
+        "uk": "напр т.зв вул проф св",
+        "el": "κ κα κκ π.χ δηλ δρ αρ",
+        "tr": "prof örn bkz sn doç yrd",
+        "id": "prof yth jl bpk sdr tn ny hlm",
+        "vi": "tp ths ts pgs gs bs",
+        "fil": "gng bb",
+        "ar": "د أ",
+    }.items()
 }
 # Closing quotes and brackets that may follow the punctuation mark ("... he said.")
 _CLOSERS = "\"'”’»)]}›"
