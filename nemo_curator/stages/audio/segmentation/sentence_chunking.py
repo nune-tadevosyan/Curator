@@ -25,7 +25,8 @@ and the first word of the next one. Among all such cuts, the ones chosen minimis
 (dynamic programming over the whole recording, not a greedy left-to-right fill):
 
     in a VAD silence, after a sentence end
-        (word ends with . ? ! and the next word is not lowercase)            0
+        (word ends with . ? ! and the next word is not lowercase;
+         not after an abbreviation such as "Dr.")                             0
     between two words with no VAD silence, after a sentence end              Costs.in_speech  3
         (only where the ASR leaves ``min_word_gap`` between the words)
     in a VAD silence, after a clause end (word ends with , ; : or a dash)    Costs.clause     5
@@ -84,6 +85,17 @@ _SENTENCE_END_BY_LANGUAGE = {"el": ";", "hy": ":"}
 # Marks inside a word that make it the last word of a sentence: the Armenian question and
 # exclamation marks sit on the stressed vowel, not at the end of the sentence.
 _SENTENCE_MARK_IN_WORD_BY_LANGUAGE = {"hy": "\u055e\u055c"}
+# Abbreviations written with a full stop that do not end a sentence: the word after them belongs
+# to the same sentence ("Dr. Smith", "z. B. Berlin"). Compared without the final full stop, in
+# lowercase. Only forms that are not also ordinary words: "no." and "etc." do end sentences.
+_NOT_SENTENCE_END = frozenset(
+    "dr prof mr mrs ms mme mlle st vs e.g i.e".split()
+)
+_NOT_SENTENCE_END_BY_LANGUAGE = {
+    "de": frozenset("nr bzw ca hr fr dipl ing z z.b d.h u.a".split()),
+    "es": frozenset("sr sra srta p.ej".split()),
+    "pt": frozenset("sr sra".split()),
+}
 # Closing quotes and brackets that may follow the punctuation mark ("... he said.")
 _CLOSERS = "\"'”’»)]}›"
 _OPENERS = "\"'“‘«([{‹¿¡"
@@ -117,6 +129,12 @@ def _base_language(language: str | None) -> str:
     return (language or "").strip().lower().replace("_", "-").split("-")[0]
 
 
+def is_abbreviation(word: str, language: str | None = None) -> bool:
+    """True for an abbreviation such as ``Dr.`` whose full stop does not end a sentence."""
+    core = word.lstrip(_OPENERS).rstrip(".").lower()
+    return core in _NOT_SENTENCE_END or core in _NOT_SENTENCE_END_BY_LANGUAGE.get(_base_language(language), ())
+
+
 def word_ending(word: str, language: str | None = None) -> str:
     """``sentence``, ``clause`` or ``phrase``, from the punctuation the word ends with.
 
@@ -125,6 +143,8 @@ def word_ending(word: str, language: str | None = None) -> str:
     """
     lang = _base_language(language)
     stripped = word.rstrip(_CLOSERS)
+    if stripped.endswith(".") and is_abbreviation(stripped, lang):
+        return KIND_PHRASE
     if stripped and stripped[-1] in _SENTENCE_END + _SENTENCE_END_BY_LANGUAGE.get(lang, ""):
         return KIND_SENTENCE
     if any(char in word for char in _SENTENCE_MARK_IN_WORD_BY_LANGUAGE.get(lang, "")):

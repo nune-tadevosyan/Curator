@@ -56,6 +56,19 @@ class TestSentenceChunking(unittest.TestCase):
         for word in ("\u0646\u0639\u0645\u060c", "\u1015\u102b\u104a", "\u0f56\u0f0d", "\u0570\u0561\u055d"):
             self.assertEqual(cs.word_ending(word), "clause", word)
 
+    def test_abbreviations_do_not_end_a_sentence(self) -> None:
+        for word in ("Dr.", "dr.", "Prof.", "Mrs.", "(Mr.", "e.g.", "St."):
+            self.assertEqual(cs.word_ending(word, "en"), "phrase", word)
+        for word in ("no.", "etc.", "door.", "U.S.", "3."):
+            self.assertEqual(cs.word_ending(word, "en"), "sentence", word)
+        self.assertEqual(cs.word_ending("bzw.", "de"), "phrase")
+        self.assertEqual(cs.word_ending("z.B.", "de-DE"), "phrase")
+        self.assertEqual(cs.word_ending("ca.", "vi"), "sentence")
+        self.assertEqual(cs.word_ending("Sra.", "es"), "phrase")
+        segments = [(0.0, 5.0), (5.5, 10.0)]
+        words = [("Ask", 0.5, 1.0), ("Dr.", 4.0, 4.9), ("Smith.", 5.6, 6.0)]
+        self.assertEqual(cs.classify_gaps(segments, words, "en"), ["phrase"])
+
     def test_marks_that_end_a_sentence_in_one_language_only(self) -> None:
         greek, armenian, question = "\u03c4\u03b9;", "\u0567:", "\u056b\u055e\u0576\u0579"
         self.assertEqual(cs.word_ending(greek), "clause")
