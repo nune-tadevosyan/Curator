@@ -301,26 +301,70 @@ Not handled: the chunker still packs a listening stretch into one chunk (there i
 silence inside a chunk), and a minimum-rate rule outside this pipeline (for example when training
 data is loaded) has to use `speech_duration` or the recording-level rate itself.
 
-### 5. Code-switched recordings and language ID per chunk
+### 5. Language ID per chunk, and code-switched recordings
 
-Language ID runs per chunk. On a long recording some chunks can come out as another language, for
-two different reasons that need opposite handling:
+Language ID runs on every chunk (SpeechBrain VoxLingua107 first, Whisper second; a chunk is kept
+when the two agree or Whisper says English, otherwise it is marked `skipped`). The language of
+each D12a recording is known, so every chunk label can be checked.
 
-- **The speaker really switches language** inside the recording. The chunk labels are right and the
-  recording is code-switched. Example (Russian recording):
-  `…игра в покер или в Dungeons and Dragons или что-то такое…`
-- **Language ID is wrong** on some chunks (short chunks, back-channels such as "mhm", noise, names).
-  ASR and the LLM stages are then prompted with the wrong language for those chunks.
+| | en | de | es | fr | it | pt | ru |
+|---|---|---|---|---|---|---|---|
+| Chunks with the right language | 99% | 69% | 68% | 75% | 75% | 78% | 12% |
+| Chunks skipped because the two models disagree | 0% | 21% | 22% | 17% | 17% | 18% | 79% |
+| Chunks labelled English in a non-English recording | - | 95 | 93 | 57 | 55 | 45 | 60 |
+| Recordings (of 80) with at least one wrong or skipped chunk | 7 | 76 | 72 | 71 | 71 | 68 | 80 |
+| Whisper alone right | 99% | 89% | 89% | 91% | 91% | 95% | 90% |
+| SpeechBrain alone right | 72% | 69% | 68% | 75% | 75% | 79% | 12% |
 
-Proposed rule, not implemented and not measured yet: compare the chunk labels of one recording.
-If one or more chunks are labelled with a wrong language, drop the whole recording; if the other
-language is really spoken, keep the recording and mark it as code-switched. Telling the two cases
-apart needs a second signal, for example the language of the ASR text of that chunk, or the
-duration of the chunk (labels on chunks under a few seconds are the least reliable).
+Two different failures:
 
-What is known so far: the D12a runs used `--skip_langid`, so there are no per-chunk labels to
-count. As a rough indication of real code-switching in this data, 4 of 1,057 Russian chunks contain
-Latin-script words (all real, such as the example above), and 6 of 2,559 human turns do.
+- **The two models disagree and the chunk is skipped, although Whisper is right.** This is most of
+  the loss. SpeechBrain gives a different language with low confidence, and Whisper's correct
+  label is not used:
+
+  | Recording | Chunk | SpeechBrain | Whisper | Words in the chunk |
+  |---|---|---|---|---|
+  | de | 49.6 s | hr, 0.11 | de, 0.99 | Ja. Yeah, aber gut, das ist ja schon mal ein guter Hinweis… |
+  | fr | 56.1 s | ms, 0.10 | fr, 1.00 | Oui. Okay. Alors, ce qui pourrait être intéressant… |
+  | pt | 52.8 s | yo, 0.11 | pt, 1.00 | Entendi. Olha, é de fato bastante delicada a sua situação… |
+  | ru | 48.8 s | be, 0.84 | ru, 0.98 | У тебя, смотри, получается, приоритет… |
+
+  In Russian SpeechBrain answers Belarusian or Croatian on almost every chunk, including chunks
+  with 20 s of speech or more (13% right), so 79% of the chunks are skipped.
+- **A listening chunk is labelled English.** A chunk with a few back-channels has almost no
+  speech in it and both models fall back to English. These chunks have a median of 2 to 6 s of
+  speech in about 40 to 50 s of chunk:
+
+  | Recording | Chunk | Speech in it | SpeechBrain | Whisper | Words in the chunk |
+  |---|---|---|---|---|---|
+  | de | 35.9 s | 2.7 s | hi, 0.22 | en, 0.89 | Mm-hmm. Mm-hmm. |
+  | de | 58.1 s | 4.8 s | bo, 0.92 | en, 0.81 | Yeah. Okay. Ja. |
+  | es | 59.2 s | 6.3 s | ms, 0.09 | en, 0.91 | Claro, mhm, Ah, muy bien, |
+
+  ASR and the LLM stages are then prompted in English for a German or Spanish chunk.
+
+What this means for a rule on the whole recording:
+
+- **"Drop the recording when a chunk has a wrong language" cannot be used as it is.** 68 to 80 of
+  80 recordings per language have at least one wrong or skipped chunk, and every one of these
+  recordings is in a single language.
+- **A wrong label on a chunk is not code-switching either.** None of the mismatches above is a
+  language switch. Real switching in this data is a few borrowed words inside a sentence, for
+  example `…игра в покер или в Dungeons and Dragons или что-то такое…` (4 of 1,057 Russian chunks
+  contain Latin-script words), and language ID on audio does not see that at all.
+
+What to decide. A rule that the measurements support:
+
+1. Decide the language once per recording, from the chunks with enough speech
+   (`speech_duration`, for example 10 s or more), weighted by speech time, and give that language
+   to every chunk of the recording. Short and listening chunks do not vote.
+2. Mark a recording as code-switched only when chunks with enough speech, covering a real share of
+   the recording, agree on a second language. Not measured here: D12a has no such recordings.
+3. Drop a recording only when its chunks with enough speech do not agree on any language.
+
+Not implemented on this branch. The first job that produced these labels needed two fixes that
+are not in the container: the `openai-whisper` package, and a model cache outside the home
+directory.
 
 ## Limits
 
