@@ -30,7 +30,7 @@ import ray
 
 # Suppress GPU-related import errors when running pytest -m "not gpu"
 with suppress(ImportError):
-    from nemo_curator.backends.experimental.ray_actor_pool import RayActorPoolExecutor
+    from nemo_curator.backends.ray_actor_pool import RayActorPoolExecutor
     from nemo_curator.pipeline import Pipeline
     from nemo_curator.stages.deduplication.exact.identification import ExactDuplicateIdentification
     from nemo_curator.stages.deduplication.id_generator import CURATOR_DEDUP_ID_STR, get_id_generator_actor
@@ -72,7 +72,6 @@ def exact_dedup_data_parquet(tmp_path: Path) -> list[FileGroupTask]:
 
     return [
         FileGroupTask(
-            task_id="exact_dedup_0",
             dataset_name="exact_dedup_dataset",
             data=[str(file1)],
             _metadata={
@@ -82,7 +81,6 @@ def exact_dedup_data_parquet(tmp_path: Path) -> list[FileGroupTask]:
             },
         ),
         FileGroupTask(
-            task_id="exact_dedup_1",
             dataset_name="exact_dedup_dataset",
             data=[str(file2)],
             _metadata={
@@ -103,7 +101,6 @@ def exact_no_dedup_data_jsonl(tmp_path: Path) -> list[FileGroupTask]:
 
     return [
         FileGroupTask(
-            task_id="no_dedup_0",
             dataset_name="no_dedup_dataset",
             data=[str(file1)],
             _metadata={
@@ -115,13 +112,30 @@ def exact_no_dedup_data_jsonl(tmp_path: Path) -> list[FileGroupTask]:
     ]
 
 
+@pytest.fixture
+def exact_normalization_data_parquet(tmp_path: Path) -> list[FileGroupTask]:
+    df = pd.DataFrame(
+        {
+            "id": [1, 2, 3, 4],
+            "text": ["  HELLO\tWORLD  ", "hello world", "Goodbye\nWORLD", "goodbye world"],
+        }
+    )
+    input_file = tmp_path / "normalization_data.parquet"
+    df.to_parquet(input_file)
+    return [FileGroupTask(dataset_name="normalization_dataset", data=[str(input_file)], _metadata={})]
+
+
 @pytest.mark.gpu
 @pytest.mark.usefixtures("ray_client_with_id_generator")
 class TestExactDuplicates:
-    @pytest.mark.parametrize("assign_id", [True, False])
-    @pytest.mark.parametrize("total_nparts", [2, 4])
+    @pytest.mark.parametrize(("assign_id", "total_nparts", "batch_size"), [(False, 2, 1), (True, 4, 5)])
     def test_dup(
-        self, exact_dedup_data_parquet: list[FileGroupTask], tmpdir: Path, total_nparts: int, assign_id: bool
+        self,
+        exact_dedup_data_parquet: list[FileGroupTask],
+        tmpdir: Path,
+        total_nparts: int,
+        assign_id: bool,
+        batch_size: int,
     ) -> None:
         stage = ExactDuplicateIdentification(
             text_field="text",
@@ -133,7 +147,7 @@ class TestExactDuplicates:
             enable_statistics=False,
             assign_id=assign_id,
             id_field="id" if not assign_id else None,
-        )
+        ).with_(batch_size=batch_size)
         pipeline = Pipeline(name="test_exact_dedup", stages=[stage])
         executor = RayActorPoolExecutor()
         pipeline.run(executor, initial_tasks=exact_dedup_data_parquet)
@@ -169,6 +183,35 @@ class TestExactDuplicates:
 
         removal_ids_df = cudf.read_parquet(tmpdir / stage.name)
         assert len(removal_ids_df) == 0
+
+    @pytest.mark.parametrize(("normalize_text", "expected_duplicates"), [(False, 0), (True, 2)])
+    def test_optional_text_normalization_before_hashing(
+        self,
+        exact_normalization_data_parquet: list[FileGroupTask],
+        tmpdir: Path,
+        normalize_text: bool,
+        expected_duplicates: int,
+    ) -> None:
+        stage = ExactDuplicateIdentification(
+            text_field="text",
+            output_path=str(tmpdir),
+            input_filetype="parquet",
+            assign_id=False,
+            id_field="id",
+            normalize_text=normalize_text,
+            total_nparts=1,
+            rmm_pool_size=None,
+            spill_memory_limit="auto",
+            enable_statistics=False,
+        )
+        pipeline = Pipeline(name="test_normalized_exact_dedup", stages=[stage])
+        pipeline.run(RayActorPoolExecutor(), initial_tasks=exact_normalization_data_parquet)
+
+        removal_ids = set(cudf.read_parquet(tmpdir / stage.name).id.to_arrow().to_pylist())
+        assert len(removal_ids) == expected_duplicates
+        if normalize_text:
+            assert len(removal_ids & {1, 2}) == 1
+            assert len(removal_ids & {3, 4}) == 1
 
     def test_bad_inputs(self, tmpdir: Path) -> None:
         with pytest.raises(ValueError, match="id_field must be None if assign_id is True"):

@@ -14,16 +14,17 @@
 
 from typing import TYPE_CHECKING, Any, Literal
 
+import cudf
+
 from nemo_curator.stages.deduplication.id_generator import CURATOR_DEDUP_ID_STR, get_id_generator_actor
 from nemo_curator.stages.deduplication.io_utils import DeduplicationIO
 from nemo_curator.stages.deduplication.shuffle_utils.rapidsmpf_shuffler import pylibcudf_to_cudf_dataframe
 from nemo_curator.stages.deduplication.shuffle_utils.stage import ShuffleStage
+from nemo_curator.stages.text.utils.text import normalize_text
 from nemo_curator.tasks import FileGroupTask
 from nemo_curator.utils.file_utils import get_fs
 
 if TYPE_CHECKING:
-    import cudf
-
     from nemo_curator.backends.base import WorkerMetadata
 
 
@@ -51,12 +52,17 @@ class ExactDuplicateIdentification(DeduplicationIO, ShuffleStage):
         Whether to assign a unique id to each document.
     id_field
         Existing id field name if not assigning a new id.
+    normalize_text
+        Whether to normalize text before hashing. Normalization lowercases text,
+        collapses whitespace runs, and trims leading and trailing whitespace.
     total_nparts
         Total number of output partitions. If None, will be set automatically by the executor.
     rmm_pool_size
         Size of the RMM GPU memory pool in bytes.
         If "auto", the memory pool is set to 90% of the free GPU memory.
         If None, the memory pool is set to 50% of the free GPU memory that can expand if needed.
+    use_async_memory
+        Whether to use a CUDA asynchronous memory resource for the shuffle.
     spill_memory_limit
         Device memory limit in bytes for spilling to host.
         If "auto", the limit is set to 80% of the RMM pool size.
@@ -76,10 +82,12 @@ class ExactDuplicateIdentification(DeduplicationIO, ShuffleStage):
         write_kwargs: dict[str, Any] | None = None,
         assign_id: bool = True,
         id_field: str | None = None,
+        normalize_text: bool = False,
         total_nparts: int | None = None,
         rmm_pool_size: int | Literal["auto"] | None = "auto",
         spill_memory_limit: int | Literal["auto"] | None = "auto",
         enable_statistics: bool = False,
+        use_async_memory: bool = True,
     ):
         if not assign_id and id_field is None:
             msg = "id_field must be provided if assign_id is False"
@@ -87,16 +95,17 @@ class ExactDuplicateIdentification(DeduplicationIO, ShuffleStage):
         elif assign_id and id_field is not None:
             msg = "id_field must be None if assign_id is True"
             raise ValueError(msg)
-        # Set instance attributes before parent initialization
+
         self.text_field = text_field
         self.input_filetype = input_filetype
         self.assign_id_field = assign_id
         self.id_field = id_field if id_field is not None else CURATOR_DEDUP_ID_STR
+        self.normalize_text = normalize_text
         self.output_fs = get_fs(
             output_path, storage_options=read_kwargs.get("storage_options") if read_kwargs is not None else None
         )
         self.output_path = self.output_fs.sep.join([output_path, self.name])
-        # Initialize using cooperative super() with all parameters
+
         super().__init__(
             id_generator=None,  # DeduplicationIO parameter
             # ShuffleStage parameters
@@ -106,6 +115,7 @@ class ExactDuplicateIdentification(DeduplicationIO, ShuffleStage):
             read_kwargs=read_kwargs,
             write_kwargs=write_kwargs,
             rmm_pool_size=rmm_pool_size,
+            use_async_memory=use_async_memory,
             spill_memory_limit=spill_memory_limit,
             enable_statistics=enable_statistics,
         )
@@ -145,32 +155,97 @@ class ExactDuplicateIdentification(DeduplicationIO, ShuffleStage):
     def outputs(self) -> tuple[list[str], list[str]]:
         return (["data"], [])
 
-    def read_and_insert(self, task: FileGroupTask) -> FileGroupTask:
-        self._check_actor_obj()
+    def _hash_and_insert(self, df: "cudf.DataFrame") -> None:
+        """Hash the text field and insert into the shuffle actor.
 
-        if self.assign_id_field and self.id_generator is None:
-            msg = "ID generator not initialized. Call setup() first."
-            raise RuntimeError(msg)
+        Parameters
+        ----------
+        df
+            DataFrame containing the id_field and text_field columns.
+        """
+        self._check_actor_obj()
+        hashed_df = df[[self.id_field]]
+        text_for_hash = df[self.text_field]
+        if self.normalize_text:
+            text_for_hash = normalize_text(text_for_hash)
+        hashed_df[EXACT_DUPLICATE_GROUP_FIELD] = text_for_hash.hash_values(method="md5")
+        self.output_columns = list(hashed_df.columns)
+        self._actor_obj.insert_chunk(hashed_df, self.output_columns)
+
+    def _read_files(self, filepaths: list[str]) -> "cudf.DataFrame":
+        """Read files and return a DataFrame.
+
+        Parameters
+        ----------
+        filepaths
+            List of file paths to read.
+
+        Returns
+        -------
+        cudf.DataFrame
+            DataFrame containing the id_field and text_field columns.
+        """
         input_columns = [self.text_field] if self.assign_id_field else [self.text_field, self.id_field]
         if self.input_filetype == "jsonl":
-            df = self.read_jsonl(
-                filepath=task.data, columns=input_columns, assign_id=self.assign_id_field, **self.read_kwargs
-            )
+            read_func = self.read_jsonl
         elif self.input_filetype == "parquet":
-            df = self.read_parquet(
-                filepath=task.data, columns=input_columns, assign_id=self.assign_id_field, **self.read_kwargs
-            )
+            read_func = self.read_parquet
         else:
             msg = f"Unsupported input filetype: {self.input_filetype}"
             raise ValueError(msg)
+        return read_func(filepaths, columns=input_columns, assign_id=self.assign_id_field, **self.read_kwargs)
 
-        hashed_df = df[[self.id_field]]
-        hashed_df[EXACT_DUPLICATE_GROUP_FIELD] = df[self.text_field].hash_values(method="md5")
-        self.output_columns = list(hashed_df.columns)
-        self.dataset_name = task.dataset_name
+    def read_and_insert_batch(self, tasks: list[FileGroupTask]) -> list[FileGroupTask]:
+        """Batch process multiple file group tasks for exact deduplication.
 
-        self._actor_obj.insert_chunk(hashed_df, self.output_columns)
-        return task
+        This method reads all files from all tasks, concatenates them (if needed),
+        hashes the text field using MD5, and inserts into the shuffle actor for
+        deduplication. Processing tasks in batches significantly improves
+        throughput by increasing the size of batches inserted during shuffle.
+
+        Parameters
+        ----------
+        tasks
+            List of FileGroupTask objects containing files to process.
+            Must contain at least one task.
+
+        Returns
+        -------
+        list[FileGroupTask]
+            The input tasks unchanged. The actual deduplication results are
+            written through the shuffle actor as a side effect.
+
+        Raises
+        ------
+        RuntimeError
+            If ID generator is not initialized when assign_id is True.
+        """
+        if self.assign_id_field and self.id_generator is None:
+            msg = "ID generator not initialized. Call setup() first."
+            raise RuntimeError(msg)
+
+        # Optimize for single-task batch to avoid unnecessary concat overhead
+        if len(tasks) == 1:
+            df = self._read_files(tasks[0].data)
+            self.dataset_name = tasks[0].dataset_name
+        else:
+            dfs = [self._read_files(task.data) for task in tasks]
+            df = cudf.concat(dfs, ignore_index=True)
+            self.dataset_name = tasks[0].dataset_name
+
+        self._hash_and_insert(df)
+        return tasks
+
+    def read_and_insert(self, task: FileGroupTask) -> FileGroupTask:
+        """Single task processing is not supported.
+
+        Raises
+        ------
+        NotImplementedError
+            Always raised as this stage only supports batch processing.
+        """
+        msg = "ExactDuplicateIdentification only supports batch processing via read_and_insert_batch"
+        raise NotImplementedError(msg)
 
     def insert_finished(self) -> None:
         super().insert_finished()
@@ -194,7 +269,6 @@ class ExactDuplicateIdentification(DeduplicationIO, ShuffleStage):
             removal_ids.to_parquet(output_file, **write_kwargs)
             result_tasks.append(
                 FileGroupTask(
-                    task_id=partition_id,
                     dataset_name=f"{self.dataset_name}_{self.name}",
                     data=[output_file],
                     _metadata={

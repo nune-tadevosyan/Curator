@@ -1,4 +1,4 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -13,47 +13,51 @@
 # limitations under the License.
 
 import os
+import re
 
-import numpy as np
 import pandas as pd
 import pytest
 
-from nemo_curator.stages.text.filters import (
-    AlphaFilter,
+from nemo_curator.stages.text.filters import DocumentFilter, Filter, Score, ScoreFilter
+from nemo_curator.stages.text.filters.heuristic import (
     BoilerPlateStringFilter,
     BulletsFilter,
     CommonEnglishWordsFilter,
-    DocumentFilter,
     EllipsisFilter,
-    GeneralCommentToCodeFilter,
-    HistogramFilter,
-    HTMLBoilerplateFilter,
     LongWordFilter,
     MeanWordLengthFilter,
     NonAlphaNumericFilter,
-    NumberOfLinesOfCodeFilter,
     NumbersFilter,
     ParenthesesFilter,
-    PerExtensionFilter,
     PornographicUrlsFilter,
     PunctuationFilter,
+    SubstringFilter,
+    SymbolsToWordsFilter,
+    UrlsFilter,
+    WhiteSpaceFilter,
+    WordCountFilter,
+    WordsWithoutAlphabetsFilter,
+)
+from nemo_curator.stages.text.filters.heuristic.code import (
+    AlphaFilter,
+    GeneralCommentToCodeFilter,
+    HTMLBoilerplateFilter,
+    NumberOfLinesOfCodeFilter,
+    PerExtensionFilter,
     PythonCommentToCodeFilter,
+    XMLHeaderFilter,
+)
+from nemo_curator.stages.text.filters.heuristic.repetition import (
     RepeatedLinesByCharFilter,
     RepeatedLinesFilter,
     RepeatedParagraphsByCharFilter,
     RepeatedParagraphsFilter,
     RepeatingDuplicateNGramsFilter,
     RepeatingTopNGramsFilter,
-    SubstringFilter,
-    SymbolsToWordsFilter,
-    TokenCountFilter,
-    UrlsFilter,
-    WhiteSpaceFilter,
-    WordCountFilter,
-    WordsWithoutAlphabetsFilter,
-    XMLHeaderFilter,
 )
-from nemo_curator.stages.text.modules import Filter, Score, ScoreFilter
+from nemo_curator.stages.text.filters.histogram import HistogramFilter
+from nemo_curator.stages.text.filters.token import TokenCountFilter
+from nemo_curator.stages.text.utils.constants import regex_url
 from nemo_curator.tasks import DocumentBatch
 
 
@@ -82,64 +86,17 @@ class DummyTokenizer:
         return text.split()
 
 
-class FakeQualityFilter(DocumentFilter):
-    """
-    Emulates FastTextQualityFilter without a model
-    """
-
-    def __init__(self, alpha: float = 3, seed: int = 42):
-        super().__init__()
-        self._alpha = alpha
-        self._seed = np.random.seed(seed)  # noqa: NPY002
+class FakeModelFilter(DocumentFilter):
+    """Minimal model-backed filter used to test actor-stage detection."""
 
     def load_model(self) -> None:
         pass
 
     def score_document(self, text: str) -> float:
-        if text == "a":
-            return 0.00
-        elif text == "b":
-            return 0.25
-        elif text == "c":
-            return 0.50
-        elif text == "d":
-            return 0.75
-        else:
-            msg = f"Unexpected text: {text}"
-            raise ValueError(msg)
+        return float(bool(text))
 
     def keep_document(self, score: float) -> bool:
-        return np.random.pareto(self._alpha) > 1 - score  # noqa: NPY002
-
-
-class FakeLangId(DocumentFilter):
-    """
-    Emulates FastTextLangId without a model
-    """
-
-    def __init__(self, min_langid_score: float = 0.3):
-        super().__init__()
-        self._cutoff = min_langid_score
-
-    def load_model(self) -> None:
-        pass
-
-    def score_document(self, text: str) -> str:
-        if text in ["a", "d"]:
-            return str([0.5, "EN"])
-        if text == "b":
-            return str([0.7, "HI"])
-        if text == "c":
-            return str([0.2, "PT"])
-        else:
-            msg = f"Unexpected text: {text}"
-            raise ValueError(msg)
-
-    def keep_document(self, score: float | str) -> bool:
-        if isinstance(score, str):
-            score = eval(score)  # noqa: S307
-
-        return score[0] >= self._cutoff
+        return bool(score)
 
 
 def all_equal(left_dataset: DocumentBatch, right_dataset: DocumentBatch) -> bool:
@@ -165,7 +122,6 @@ def list_to_dataset(documents: list[str], col_name: str = "text") -> DocumentBat
 
     return DocumentBatch(
         data=pdf,
-        task_id="batch_1",
         dataset_name="test_1",
     )
 
@@ -174,7 +130,6 @@ def list_to_dataset(documents: list[str], col_name: str = "text") -> DocumentBat
 def letter_count_data() -> DocumentBatch:
     return DocumentBatch(
         data=pd.DataFrame({"documents": ["Two aa", "a a Three a", "Five aaa aa", "aaaSeven aaaa"]}),
-        task_id="batch_1",
         dataset_name="test_1",
     )
 
@@ -188,11 +143,21 @@ class TestFilterModule:
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"documents": ["Five aaa aa", "aaaSeven aaaa"]}),
-            task_id="batch_1_letter_count",
             dataset_name="test_1",
         )
 
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
+
+    def test_verbose_logs_batch_counts(
+        self, letter_count_data: DocumentBatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level("INFO"):
+            ScoreFilter(LetterCountFilter(), text_field="documents", verbose=True).process(letter_count_data)
+            Filter(lambda text: "Five" in text, filter_field="documents", verbose=True).process(letter_count_data)
+
+        assert "retained 2/4 rows" in caplog.text
+        assert "filter_fn batch" in caplog.text
+        assert "retained 1/4 rows" in caplog.text
 
     def test_score_document(self, letter_count_data: DocumentBatch) -> None:
         letter_filter = LetterCountFilter()
@@ -233,7 +198,6 @@ class TestFilterModule:
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"documents": ["Five aaa aa", "aaaSeven aaaa"]}),
-            task_id="batch_1_letter_count",
             dataset_name="test_1",
         )
         expected_data.data[score_field] = pd.Series([5, 7])
@@ -256,7 +220,6 @@ class TestFilterModule:
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"documents": ["Five aaa aa", "aaaSeven aaaa"]}),
-            task_id="batch_1_score_fn_filter_fn",
             dataset_name="test_1",
         )
         expected_data.data[score_field] = pd.Series([5, 7])
@@ -279,7 +242,6 @@ class TestFilterModule:
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"documents": ["Five aaa aa", "aaaSeven aaaa"]}),
-            task_id="batch_1_letter_count_letter_count",
             dataset_name="test_1",
         )
         expected_data.data[score_field] = pd.Series([5, 7])
@@ -293,10 +255,55 @@ class TestFilterModule:
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"documents": ["Two aa", "a a Three a"]}),
-            task_id="batch_1_letter_count",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
+
+    @pytest.mark.parametrize(("invert", "expected"), [([False], False), ([True], True)])
+    def test_one_element_invert_is_the_same_as_the_bare_value(
+        self, letter_count_data: DocumentBatch, invert: list[bool], expected: bool
+    ) -> None:
+        """A one-element list means "the same for every filter".
+
+        _format_field_list used to wrap the list rather than repeat its entry, so
+        each filter saw [False], which is truthy, and both were inverted whatever
+        the value was.
+        """
+        as_list = ScoreFilter(
+            [LetterCountFilter(letter="a"), LetterCountFilter(letter="e", min_count=2)],
+            text_field="documents",
+            score_field=["a_count", "e_count"],
+            invert=invert,
+        )
+        as_bare = ScoreFilter(
+            [LetterCountFilter(letter="a"), LetterCountFilter(letter="e", min_count=2)],
+            text_field="documents",
+            score_field=["a_count", "e_count"],
+            invert=expected,
+        )
+
+        assert as_list.invert == [expected, expected]
+        assert all_equal(as_bare.process(letter_count_data), as_list.process(letter_count_data))
+
+    def test_one_element_text_field_is_the_same_as_the_bare_value(self, letter_count_data: DocumentBatch) -> None:
+        """The same broadcast, on the field name rather than the flag.
+
+        Wrapped, each filter was handed ["documents"], and df[["documents"]] is
+        a DataFrame, so the filter ran against a Series instead of a string.
+        """
+        as_list = ScoreFilter(
+            [LetterCountFilter(letter="a"), LetterCountFilter(letter="e", min_count=2)],
+            text_field=["documents"],
+            score_field=["a_count", "e_count"],
+        )
+        as_bare = ScoreFilter(
+            [LetterCountFilter(letter="a"), LetterCountFilter(letter="e", min_count=2)],
+            text_field="documents",
+            score_field=["a_count", "e_count"],
+        )
+
+        assert as_list.text_field == ["documents", "documents"]
+        assert all_equal(as_bare.process(letter_count_data), as_list.process(letter_count_data))
 
     @pytest.mark.parametrize("score_field", [None, "a_count", ["a_count"], ["a_count", "e_count"]])
     def test_score_filter_chain(self, letter_count_data: DocumentBatch, score_field: list[str] | None) -> None:
@@ -324,7 +331,6 @@ class TestFilterModule:
 
         expected_data = DocumentBatch(
             data=expected_df,
-            task_id="batch_1_score_filter_chain_of_letter_count_letter_count",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
@@ -358,7 +364,6 @@ class TestFilterModule:
 
         expected_data = DocumentBatch(
             data=expected_df,
-            task_id="batch_1_score_chain_of_letter_count_letter_count",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
@@ -373,7 +378,6 @@ class TestFilterModule:
                     "e_count": [0, 2, 1, 2],
                 }
             ),
-            task_id="batch_1",
             dataset_name="test_1",
         )
 
@@ -402,7 +406,6 @@ class TestFilterModule:
 
         expected_data = DocumentBatch(
             data=expected_df,
-            task_id="batch_1_filter_chain_of_letter_count_letter_count",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
@@ -423,11 +426,10 @@ class TestFilterModule:
         filtered_data = filters.process(intermediate_data)
 
         # Empty DataFrame
-        expected_df = pd.DataFrame(columns=["documents"], index=pd.Index([], dtype=object))
+        expected_df = pd.DataFrame({"documents": pd.Series(dtype="str")})
 
         expected_data = DocumentBatch(
             data=expected_df,
-            task_id="batch_1_letter_count",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
@@ -446,7 +448,6 @@ class TestFilterModule:
 
         expected_data = DocumentBatch(
             data=expected_df,
-            task_id="batch_1_score_filter_chain_of_letter_count_letter_count",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
@@ -459,13 +460,9 @@ class TestFilterModule:
         assert test_filter.ray_stage_spec() == {"is_actor_stage": False}
 
         # Has load_model
-        test_filter = ScoreFilter(FakeQualityFilter(), text_field="documents")
+        test_filter = ScoreFilter(FakeModelFilter(), text_field="documents")
         assert test_filter.ray_stage_spec() == {"is_actor_stage": True}
-        test_filter = Score(FakeQualityFilter(), text_field="documents", score_field="score")
-        assert test_filter.ray_stage_spec() == {"is_actor_stage": True}
-        test_filter = ScoreFilter(FakeLangId(), text_field="documents")
-        assert test_filter.ray_stage_spec() == {"is_actor_stage": True}
-        test_filter = Score(FakeLangId(), text_field="documents", score_field="score")
+        test_filter = Score(FakeModelFilter(), text_field="documents", score_field="score")
         assert test_filter.ray_stage_spec() == {"is_actor_stage": True}
 
         # Has load_tokenizer
@@ -485,7 +482,6 @@ class TestHeuristicFilters:
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"text": ["This is a test case.", "$aaa"]}),
-            task_id="batch_1_alpha_numeric",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
@@ -505,7 +501,18 @@ class TestHeuristicFilters:
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"text": ["full of words", "barely ok 3 4 5 6 7 8 9 #"]}),
-            task_id="batch_1_symbol_to_word",
+            dataset_name="test_1",
+        )
+        assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
+
+    def test_symbolswords_zh_with_spaces(self) -> None:
+        dataset = list_to_dataset(["我用 Python 写代码。", "... ... 标题"])
+        filters = ScoreFilter(SymbolsToWordsFilter(lang="zh"))
+
+        filtered_data = filters.process(dataset)
+
+        expected_data = DocumentBatch(
+            data=pd.DataFrame({"text": ["我用 Python 写代码。"]}),
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
@@ -518,7 +525,6 @@ class TestHeuristicFilters:
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"text": ["purely letters", "$!@$@!$!@", "abcdefghi1"]}),
-            task_id="batch_1_numbers_ratio",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
@@ -547,10 +553,61 @@ class TestHeuristicFilters:
                     ]
                 }
             ),
-            task_id="batch_1_urls_ratio",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
+
+    def test_url_regex_does_not_swallow_html_tags(self) -> None:
+        # Regression for #1601. The old `[$-_...]` range silently matched
+        # `<`, `>`, `;`, `"`, etc., so a URL match bled past the URL into
+        # surrounding HTML/punctuation.
+        assert regex_url.findall("see http://x.com<bad> for details") == ["http://x.com"]
+        assert regex_url.findall("click http://example.com;next") == ["http://example.com"]
+
+    def test_url_regex_matches_path_query_and_hash(self) -> None:
+        # Path `/`, query `?key=val`, and fragment `#section` were
+        # previously matched only as a side effect of the broken range.
+        assert regex_url.findall("http://example.com/foo/bar baz") == ["http://example.com/foo/bar"]
+        assert regex_url.findall("https://x.com/path?q=foo#section here") == ["https://x.com/path?q=foo#section"]
+
+    def test_url_regex_still_matches_allowed_characters(self) -> None:
+        # Characters the original class intended to allow: letters,
+        # digits, `$`, `_`, `@`, `.`, `&`, `+`, `-`, `!`, `*`, `(`, `)`,
+        # `,`, `/`, and percent-encoded escapes.
+        text = "ref https://A.B-C_D+E&f!*(g),h/i%2F end"
+
+        assert regex_url.findall(text) == ["https://A.B-C_D+E&f!*(g),h/i%2F"]
+
+    def test_urls_filter_accepts_custom_regex(self) -> None:
+        # Per the discussion on #1601, the URL regex should be
+        # customizable on the filter so callers can swap in a stricter or
+        # looser pattern (e.g. `r"https?://[^\s]+"`).
+        dataset = list_to_dataset(
+            [
+                "ftp://files.example.com/archive.tar.gz",
+                "no urls here!",
+                "https://www.nvidia.com/en-us/",
+            ]
+        )
+        # Custom regex matches `ftp://` URLs that the default does not.
+        filters = ScoreFilter(UrlsFilter(url_regex=r"ftp://[^\s]+"))
+
+        filtered_data = filters.process(dataset)
+
+        expected_data = DocumentBatch(
+            data=pd.DataFrame({"text": ["no urls here!", "https://www.nvidia.com/en-us/"]}),
+            dataset_name="test_1",
+        )
+        assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
+
+    def test_urls_filter_accepts_compiled_pattern(self) -> None:
+        # The custom regex argument should also accept a pre-compiled
+        # `re.Pattern` instance, not just a string.
+        compiled = re.compile(r"https?://[^\s]+")
+        urls_filter = UrlsFilter(url_regex=compiled)
+
+        # The constructor stores the same compiled object, not a re-compile.
+        assert urls_filter._url_regex is compiled
 
     def test_bullets(self) -> None:
         dataset = list_to_dataset(
@@ -575,7 +632,6 @@ class TestHeuristicFilters:
                     ]
                 }
             ),
-            task_id="batch_1_bullet_ratio",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
@@ -588,7 +644,50 @@ class TestHeuristicFilters:
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"text": ["good", "123\b"]}),
-            task_id="batch_1_white_space",
+            dataset_name="test_1",
+        )
+        assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
+
+    @pytest.mark.parametrize("text", ["", " ", "\n\n", "\xa0"])
+    @pytest.mark.parametrize(
+        ("filter_cls", "expected_score"),
+        [
+            (SymbolsToWordsFilter, 1.0),
+            (BulletsFilter, 1.0),
+            (LongWordFilter, 1001),
+            (MeanWordLengthFilter, 0.0),
+            (PunctuationFilter, 1.0),
+            (EllipsisFilter, 1.0),
+            (WordsWithoutAlphabetsFilter, 0.0),
+        ],
+    )
+    def test_empty_document(self, filter_cls: type[DocumentFilter], expected_score: float, text: str) -> None:
+        doc_filter = filter_cls()
+        score = doc_filter.score_document(text)
+        assert score == expected_score
+        assert doc_filter.keep_document(score) is False
+
+    @pytest.mark.parametrize(
+        "filter_cls",
+        [
+            SymbolsToWordsFilter,
+            BulletsFilter,
+            LongWordFilter,
+            MeanWordLengthFilter,
+            PunctuationFilter,
+            EllipsisFilter,
+            WordsWithoutAlphabetsFilter,
+        ],
+    )
+    def test_empty_document_score_filter(self, filter_cls: type[DocumentFilter]) -> None:
+        good = "This is a normal sentence with enough words to pass."
+        documents = ["", good, " ", "\n\n"]
+        filters = ScoreFilter(filter_cls())
+
+        filtered_data = filters.process(list_to_dataset(documents))
+
+        expected_data = DocumentBatch(
+            data=pd.DataFrame({"text": [good]}),
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
@@ -601,7 +700,6 @@ class TestHeuristicFilters:
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"text": ["this is completely absolutely fine", "123456789("]}),
-            task_id="batch_1_parentheses_ratio",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
@@ -614,7 +712,6 @@ class TestHeuristicFilters:
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"text": ["tiny"]}),
-            task_id="batch_1_max_word_length",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
@@ -627,7 +724,6 @@ class TestHeuristicFilters:
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"text": ["two words", "$#@$ %$@$#@ !#@!"]}),
-            task_id="batch_1_word_count",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
@@ -640,7 +736,19 @@ class TestHeuristicFilters:
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"text": ["你好。", "我喜欢学习中文。"]}),
-            task_id="batch_1_word_count",
+            dataset_name="test_1",
+        )
+        assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
+
+    def test_wordcount_zh_ignores_spaces(self) -> None:
+        # 5 words: 我用 / Python / 写 / 代码 / 。, the two spaces are not words
+        dataset = list_to_dataset(["我用 Python 写代码。"])
+        filters = ScoreFilter(WordCountFilter(min_words=2, max_words=5, lang="zh"))
+
+        filtered_data = filters.process(dataset)
+
+        expected_data = DocumentBatch(
+            data=pd.DataFrame({"text": ["我用 Python 写代码。"]}),
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
@@ -654,7 +762,6 @@ class TestHeuristicFilters:
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"text": ["猫が寝ます。", "私は日本語のテキストを分割します。"]}),
-            task_id="batch_1_word_count_ja",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
@@ -680,7 +787,6 @@ class TestHeuristicFilters:
                     ]
                 }
             ),
-            task_id="batch_1_boilerplate_string_ratio",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
@@ -701,33 +807,30 @@ class TestHeuristicFilters:
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"text": ["superlongword short", "evenly balanced"]}),
-            task_id="batch_1_mean_word_length",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
 
     def test_repeatedlines(self) -> None:
-        dataset = list_to_dataset(["totally unique", "half.\nhalf."])
+        dataset = list_to_dataset(["", "   ", "\n\n", "totally unique", "half.\nhalf."])
         filters = ScoreFilter(RepeatedLinesFilter())
 
         filtered_data = filters.process(dataset)
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"text": ["totally unique"]}),
-            task_id="batch_1_repeated_lines",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
 
     def test_repeatedparagraphs(self) -> None:
-        dataset = list_to_dataset(["totally unique", "half.\n\nhalf."])
+        dataset = list_to_dataset(["", "   ", "\n\n", "totally unique", "half.\n\nhalf."])
         filters = ScoreFilter(RepeatedParagraphsFilter())
 
         filtered_data = filters.process(dataset)
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"text": ["totally unique"]}),
-            task_id="batch_1_repeated_paragraphs",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
@@ -735,6 +838,9 @@ class TestHeuristicFilters:
     def test_repeatedlineschar(self) -> None:
         dataset = list_to_dataset(
             [
+                "",
+                "   ",
+                "\n\n",
                 "totally unique",
                 "a.\na.\nvery very very short duplicate.",
                 "half.\nhalf.",
@@ -747,7 +853,6 @@ class TestHeuristicFilters:
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"text": ["totally unique", "a.\na.\nvery very very short duplicate."]}),
-            task_id="batch_1_repeated_lines_char",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
@@ -755,6 +860,9 @@ class TestHeuristicFilters:
     def test_repeatedparagraphschar(self) -> None:
         dataset = list_to_dataset(
             [
+                "",
+                "   ",
+                "\n\n",
                 "totally unique",
                 "a.\n\n  a.\n\n  very very very short duplicate.",
                 "half.\n\nhalf.",
@@ -767,10 +875,25 @@ class TestHeuristicFilters:
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"text": ["totally unique", "a.\n\n  a.\n\n  very very very short duplicate."]}),
-            task_id="batch_1_repeated_paragraphs_char",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
+
+    @pytest.mark.parametrize(
+        "filter_cls",
+        [
+            RepeatedLinesFilter,
+            RepeatedParagraphsFilter,
+            RepeatedLinesByCharFilter,
+            RepeatedParagraphsByCharFilter,
+        ],
+    )
+    @pytest.mark.parametrize("empty_input", ["", "   ", "\n", "\n\n", "\t \r\n"])
+    def test_repetition_filters_empty_text(self, filter_cls: type, empty_input: str) -> None:
+        filt = filter_cls()
+        score = filt.score_document(empty_input)
+        assert score == 0.0
+        assert filt.keep_document(score) is False
 
     def test_repeatingtopngrams(self) -> None:
         dataset = list_to_dataset(
@@ -794,7 +917,6 @@ class TestHeuristicFilters:
                     ]
                 }
             ),
-            task_id="batch_1_repeating_top_2grams",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
@@ -807,7 +929,6 @@ class TestHeuristicFilters:
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"text": ["totally fine", "a a a a this should be fine as well"]}),
-            task_id="batch_1_repeating_dup_2gram",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
@@ -820,7 +941,6 @@ class TestHeuristicFilters:
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"text": ["good.", "just\n barely\n fine\n ok\n yep."]}),
-            task_id="batch_1_punctuation",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
@@ -833,7 +953,6 @@ class TestHeuristicFilters:
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"text": ["good.", "just...\n barely...\n fine...\n ok...\n yep."]}),
-            task_id="batch_1_ellipsis",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
@@ -846,7 +965,6 @@ class TestHeuristicFilters:
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"text": ["the and", "the and and of to"]}),
-            task_id="batch_1_common_english_words",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
@@ -859,7 +977,6 @@ class TestHeuristicFilters:
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"text": ["totally fine", "good good good good !"]}),
-            task_id="batch_1_words_without_alphabets",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
@@ -878,7 +995,6 @@ class TestHeuristicFilters:
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"text": ["no url", "fine url https://www.nvidia.com/en-us/"]}),
-            task_id="batch_1_PornographicUrlsFilter",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
@@ -910,7 +1026,6 @@ class TestHeuristicFilters:
                     ]
                 }
             ),
-            task_id="batch_1_histogram",
             dataset_name="test_1",
         )
         expected_data2 = DocumentBatch(
@@ -923,7 +1038,6 @@ class TestHeuristicFilters:
                     ]
                 }
             ),
-            task_id="batch_1_histogram",
             dataset_name="test_1",
         )
         assert all_equal(expected_data1, filtered_data1), f"Expected {expected_data1} but got {filtered_data1}"
@@ -967,7 +1081,6 @@ class TestTokenCountFilter:
         # We expect to keep only the documents with exactly 2 or 3 tokens.
         expected_dataset = DocumentBatch(
             data=pd.DataFrame({"text": ["hello world", "another test case"]}),
-            task_id="batch_1_token_count",
             dataset_name="test_1",
         )
         assert all_equal(expected_dataset, filtered_dataset)
@@ -992,7 +1105,6 @@ class TestTokenCountFilter:
         # We expect to keep all documents.
         expected_dataset = DocumentBatch(
             data=pd.DataFrame({"text": docs}),
-            task_id="batch_1_token_count",
             dataset_name="test_1",
         )
         assert all_equal(expected_dataset, filtered_dataset)
@@ -1054,7 +1166,6 @@ class TestSubstringFilter:
         # Expect only those records where the text starts with "Hello".
         expected_dataset = DocumentBatch(
             data=pd.DataFrame({"text": ["Hello world", "Hello everyone"]}),
-            task_id="batch_1_SubstringFilter",
             dataset_name="test_1",
         )
 
@@ -1077,7 +1188,6 @@ class TestSubstringFilter:
         # Expect only those records that end with "end".
         expected_dataset = DocumentBatch(
             data=pd.DataFrame({"text": ["This is the end", "Not matching end", "The end"]}),
-            task_id="batch_1_SubstringFilter",
             dataset_name="test_1",
         )
 
@@ -1094,7 +1204,6 @@ class TestSubstringFilter:
         # Expect documents that contain "test" anywhere.
         expected_dataset = DocumentBatch(
             data=pd.DataFrame({"text": ["test case", "This is a testcase", "another test"]}),
-            task_id="batch_1_SubstringFilter",
             dataset_name="test_1",
         )
 
@@ -1113,7 +1222,6 @@ class TestCodeFilters:
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"text": [doc_1, doc_4]}),
-            task_id="batch_1_python_comment_ratio",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
@@ -1130,7 +1238,6 @@ class TestCodeFilters:
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"text": [doc_1, doc_4]}),
-            task_id="batch_1_comment_ratio",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
@@ -1150,7 +1257,6 @@ class TestCodeFilters:
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"text": [doc_2]}),
-            task_id="batch_1_num_lines",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
@@ -1163,7 +1269,6 @@ class TestCodeFilters:
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"text": ["no header"]}),
-            task_id="batch_1_xml_header",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
@@ -1176,7 +1281,6 @@ class TestCodeFilters:
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"text": ["full of alphabet", "mixed <>"]}),
-            task_id="batch_1_alpha_filter",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
@@ -1224,7 +1328,6 @@ class TestCodeFilters:
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"text": [good_doc]}),
-            task_id="batch_1_html_boilerplate",
             dataset_name="test_1",
         )
         assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
@@ -1262,7 +1365,6 @@ class TestCodeFilters:
 
         expected_data = DocumentBatch(
             data=pd.DataFrame({"text": [good_cpp]}),
-            task_id="batch_1_per_extension_filter",
             dataset_name="test_1",
         )
 
@@ -1282,31 +1384,3 @@ class TestCodeFilters:
     ) -> None:
         line_statistics = per_extension_filter._line_statistics(content)
         assert line_statistics == expected, f"Expected {expected} but got {line_statistics}"
-
-
-class TestClassifierFilters:
-    def test_fake_quality_filter(self) -> None:
-        dataset = list_to_dataset(["a", "b", "c", "d"])
-        filters = ScoreFilter(FakeQualityFilter())
-
-        filtered_data = filters.process(dataset)
-
-        expected_data = DocumentBatch(
-            data=pd.DataFrame({"text": ["b", "c", "d"]}),
-            task_id="batch_1_FakeQualityFilter",
-            dataset_name="test_1",
-        )
-        assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"
-
-    def test_fake_langid_filter(self) -> None:
-        dataset = list_to_dataset(["a", "b", "c", "d"])
-        filters = ScoreFilter(FakeLangId())
-
-        filtered_data = filters.process(dataset)
-
-        expected_data = DocumentBatch(
-            data=pd.DataFrame({"text": ["a", "b", "d"]}),
-            task_id="batch_1_FakeLangId",
-            dataset_name="test_1",
-        )
-        assert all_equal(expected_data, filtered_data), f"Expected {expected_data} but got {filtered_data}"

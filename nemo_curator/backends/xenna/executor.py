@@ -20,7 +20,11 @@ from cosmos_xenna.utils.verbosity import VerbosityLevel
 from loguru import logger
 
 from nemo_curator.backends.base import BaseExecutor
-from nemo_curator.backends.utils import register_loguru_serializer
+from nemo_curator.backends.utils import (
+    get_stage_num_workers_per_node,
+    register_loguru_serializer,
+    validate_num_workers_per_node,
+)
 from nemo_curator.backends.xenna.adapter import create_named_xenna_stage_adapter
 from nemo_curator.stages.base import ProcessingStage
 from nemo_curator.tasks import EmptyTask, Task
@@ -73,11 +77,34 @@ class XennaExecutor(BaseExecutor):
         stage_specs = []
 
         # Initialize with initial tasks if provided, otherwise start with EmptyTask
-        initial_tasks = initial_tasks if initial_tasks else [EmptyTask]
+        initial_tasks = initial_tasks if initial_tasks else [EmptyTask()]
 
         for stage in stages:
             # Get stage configuration
             stage_config = stage.xenna_stage_spec()
+            if "num_workers" in stage_config:
+                msg = f"Stage {stage.name} sets num_workers in xenna_stage_spec(). Use num_workers() instead."
+                raise ValueError(msg)
+
+            num_workers = stage.num_workers()
+            num_workers_per_node = get_stage_num_workers_per_node(stage)
+            legacy_num_workers_per_node = validate_num_workers_per_node(
+                stage_config.get("num_workers_per_node"), stage.name
+            )
+            if num_workers_per_node is not None and legacy_num_workers_per_node is not None:
+                msg = (
+                    f"Stage {stage.name} sets both num_workers_per_node() and "
+                    "xenna_stage_spec()['num_workers_per_node']. Use only one worker sizing option."
+                )
+                raise ValueError(msg)
+            if num_workers_per_node is None:
+                num_workers_per_node = legacy_num_workers_per_node
+            if num_workers is not None and num_workers_per_node is not None:
+                msg = (
+                    f"Stage {stage.name} sets both num_workers() and num_workers_per_node. "
+                    "Use only one worker sizing option."
+                )
+                raise ValueError(msg)
 
             # Create Xenna stage adapter with the original stage's name
             xenna_stage = create_named_xenna_stage_adapter(
@@ -87,8 +114,8 @@ class XennaExecutor(BaseExecutor):
             # Create stage spec with configuration from stage
             stage_spec = pipelines_v1.StageSpec(
                 stage=xenna_stage,
-                num_workers=stage_config.get("num_workers"),
-                num_workers_per_node=stage_config.get("num_workers_per_node"),
+                num_workers=num_workers,
+                num_workers_per_node=num_workers_per_node,
                 num_setup_attempts_python=stage_config.get("num_setup_attempts_python"),
                 num_run_attempts_python=stage_config.get("num_run_attempts_python"),
                 ignore_failures=stage_config.get("ignore_failures"),
@@ -136,11 +163,14 @@ class XennaExecutor(BaseExecutor):
 
         try:
             register_loguru_serializer()
+            # Prevent Ray from overriding accelerator env vars when num_gpus=0, letting Xenna manage them instead.
             ray.init(
                 ignore_reinit_error=True,
                 runtime_env={
                     # We need to set this env var to avoid ray from setting CUDA_VISIBLE_DEVICES and let xenna do it
-                    "env_vars": {"RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "0"}
+                    "env_vars": {
+                        "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
+                    }
                 },
             )
             # Run the pipeline (this will re-initialize ray but that'll be a no-op and the ray.init above will take precedence)

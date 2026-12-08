@@ -49,18 +49,17 @@ from nemo_curator.stages.text.download.arxiv.iterator import ArxivIterator
 from nemo_curator.stages.text.download.base import URLGenerator
 from nemo_curator.stages.text.download.base.iterator import DocumentIterateExtractStage
 from nemo_curator.stages.text.download.base.url_generation import URLGenerationStage
-from nemo_curator.stages.text.filters import (
-    FastTextLangId,
+from nemo_curator.stages.text.filters import ScoreFilter
+from nemo_curator.stages.text.filters.fasttext import FastTextLangId
+from nemo_curator.stages.text.filters.heuristic import (
     PunctuationFilter,
-    RepeatedLinesFilter,
-    RepeatingTopNGramsFilter,
     UrlsFilter,
     WordCountFilter,
 )
+from nemo_curator.stages.text.filters.heuristic.repetition import RepeatedLinesFilter, RepeatingTopNGramsFilter
 from nemo_curator.stages.text.io.writer import JsonlWriter, ParquetWriter
 from nemo_curator.stages.text.modules.add_id import AddId
-from nemo_curator.stages.text.modules.score_filter import ScoreFilter
-from nemo_curator.tasks import DocumentBatch, _EmptyTask
+from nemo_curator.tasks import DocumentBatch, EmptyTask
 from nemo_curator.tasks.utils import TaskPerfUtils
 
 # Default filter parameters
@@ -95,7 +94,7 @@ class LocalTarUrlGenerator(URLGenerator):
 
 
 @dataclass
-class LocalArxivExtractStage(CompositeStage[_EmptyTask, DocumentBatch]):
+class LocalArxivExtractStage(CompositeStage[EmptyTask, DocumentBatch]):
     """Composite stage for processing local ArXiv tar files.
 
     This stage:
@@ -335,7 +334,9 @@ def run_benchmark(args: argparse.Namespace) -> dict:
 
     # Calculate metrics from stage performance data
     num_tar_files = len(results) if results else 0
-    num_input_documents = TaskPerfUtils.get_aggregated_stage_stat(results, "extract_", "num_items_processed")
+    # add_id is the first stage processing DocumentBatches, so its num_items_processed
+    # reflects the total number of documents extracted (rows), not tar file count.
+    num_input_documents = TaskPerfUtils.get_aggregated_stage_stat(results, "add_id", "num_items_processed")
     writer_stage_name = f"{args.output_format}_writer"
     num_output_documents = TaskPerfUtils.get_aggregated_stage_stat(results, writer_stage_name, "num_items_processed")
     throughput_tar_files_per_sec = num_tar_files / elapsed if elapsed > 0 else 0
@@ -457,7 +458,11 @@ def main() -> int:
     # ========== EXECUTOR OPTIONS ==========
     p.add_argument("--executor", type=str, default="ray_data", choices=["xenna", "ray_data", "ray_actors"])
 
+    p.add_argument(
+        "--save-tasks", action=argparse.BooleanOptionalAction, default=True, help="Save completed tasks in tasks.pkl"
+    )
     args = p.parse_args()
+    save_tasks = vars(args).pop("save_tasks")
 
     # Validate: tar_input_path is required when not downloading from S3
     if not args.download_from_s3 and not args.tar_input_path:
@@ -481,12 +486,12 @@ def main() -> int:
         },
         "tasks": [],
     }
-    success_code = 0
+    success_code = 1
     try:
         results = run_benchmark(args)
         success_code = 0 if results["metrics"]["is_success"] else 1
     finally:
-        write_benchmark_results(results, args.benchmark_results_path)
+        write_benchmark_results(results, args.benchmark_results_path, save_tasks=save_tasks)
     return success_code
 
 

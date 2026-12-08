@@ -25,27 +25,29 @@ from pathlib import Path
 from typing import Any
 
 from loguru import logger
-from utils import setup_executor, write_benchmark_results
+from utils import load_dataset_files, setup_executor, write_benchmark_results
 
 from nemo_curator.pipeline import Pipeline
-from nemo_curator.stages.text.io.reader import ParquetReader
+from nemo_curator.stages.text.io.reader import JsonlReader, ParquetReader
 from nemo_curator.stages.text.io.writer import ParquetWriter
-from nemo_curator.stages.text.modifiers import (
+from nemo_curator.stages.text.modifiers import Modify
+from nemo_curator.stages.text.modifiers.string import (
     BoilerPlateStringModifier,
     MarkdownRemover,
     NewlineNormalizer,
     QuotationRemover,
-    UnicodeReformatter,
     UrlRemover,
 )
-from nemo_curator.stages.text.modules import Modify
+from nemo_curator.stages.text.modifiers.unicode import UnicodeReformatter
 
 
-def run_modify_benchmark(
+def run_modify_benchmark(  # noqa: PLR0913
     input_path: Path,
     output_path: Path,
     executor_name: str,
     benchmark_results_path: Path,
+    dataset_size_gb: float | None = None,
+    input_filetype: str = "jsonl",
 ) -> dict[str, Any]:
     """Run the Modify benchmark and collect comprehensive metrics."""
 
@@ -64,7 +66,15 @@ def run_modify_benchmark(
 
     pipeline = Pipeline(name="modifier_pipeline")
 
-    pipeline.add_stage(ParquetReader(input_path))
+    if dataset_size_gb is not None:
+        file_paths = load_dataset_files(input_path, dataset_size_gb, keep_extensions=input_filetype)
+        logger.info(f"Dataset size limit: {dataset_size_gb} GB ({len(file_paths)} files selected)")
+        reader = (
+            JsonlReader(file_paths=file_paths) if input_filetype == "jsonl" else ParquetReader(file_paths=file_paths)
+        )
+    else:
+        reader = JsonlReader(input_path) if input_filetype == "jsonl" else ParquetReader(input_path)
+    pipeline.add_stage(reader)
 
     # Add modify stages
     pipeline.add_stage(Modify(BoilerPlateStringModifier()))
@@ -90,7 +100,7 @@ def run_modify_benchmark(
         logger.success(f"Processed {num_documents_processed} documents")
         success = True
 
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         error_traceback = traceback.format_exc()
         logger.error(f"Benchmark failed: {e}")
         logger.debug(f"Full traceback:\n{error_traceback}")
@@ -127,33 +137,38 @@ def main() -> int:
     )
     # Executor
     parser.add_argument("--executor", default="ray_data", choices=["xenna", "ray_data"], help="Executor to use")
+    parser.add_argument(
+        "--dataset-size-gb", type=float, default=None, help="Limit input to approximately this many GB of files"
+    )
+    parser.add_argument("--input-filetype", default="jsonl", choices=["parquet", "jsonl"], help="Input file format")
 
+    parser.add_argument(
+        "--save-tasks", action=argparse.BooleanOptionalAction, default=True, help="Save completed tasks in tasks.pkl"
+    )
     args = parser.parse_args()
+    save_tasks = vars(args).pop("save_tasks")
 
     logger.info("=== Modify Benchmark Starting ===")
     logger.info(f"Arguments: {vars(args)}")
 
+    results = {
+        "params": vars(args),
+        "metrics": {
+            "is_success": False,
+        },
+        "tasks": [],
+    }
     try:
         results = run_modify_benchmark(
             input_path=args.input_path,
             output_path=args.output_path,
             executor_name=args.executor,
             benchmark_results_path=args.benchmark_results_path,
+            dataset_size_gb=args.dataset_size_gb,
+            input_filetype=args.input_filetype,
         )
-
-    except Exception as e:  # noqa: BLE001
-        error_traceback = traceback.format_exc()
-        print(f"Benchmark failed: {e}")
-        logger.debug(f"Full traceback:\n{error_traceback}")
-        results = {
-            "params": vars(args),
-            "metrics": {
-                "is_success": False,
-            },
-            "tasks": [],
-        }
     finally:
-        write_benchmark_results(results, args.benchmark_results_path)
+        write_benchmark_results(results, args.benchmark_results_path, save_tasks=save_tasks)
 
     # Return proper exit code based on success
     return 0 if results["metrics"]["is_success"] else 1

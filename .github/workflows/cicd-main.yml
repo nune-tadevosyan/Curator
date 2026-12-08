@@ -14,6 +14,8 @@
 
 name: CICD NeMo Curator
 on:
+  merge_group:
+    types: [checks_requested]
   schedule:
     - cron: 0 0 * * *
   push:
@@ -31,16 +33,27 @@ permissions:
   actions: write  # Required for gh run cancel
 
 env:
+  container-registry: ${{ vars.DEFAULT_CONTAINER_REGISTRY }}
   UV_HTTP_TIMEOUT: 60
 
 jobs:
+  ephemeral-runner-routing:
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_ephemeral_runner_routing.yml@4fe957d4ea5816af1d67fae130bbab4b434c10b3 # v1.9.2
+    with:
+      lane: ${{ vars.NEMO_CI_EPHEMERAL_LANE }}
+      legacy_label: ${{ vars.NON_NVIDIA_RUNNER_PREFIX }}
+      run_id: ${{ github.run_id }}
+      run_attempt: ${{ github.run_attempt }}
+
   pre-flight:
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@v0.69.1
+    needs: [ephemeral-runner-routing]
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@d0878a142525ff79366ca96fbc0b306cd8d64670 # v1.9.0
     with:
       default_runner_prefix: ${{ vars.DEFAULT_RUNNER_PREFIX }}
-      non_nvidia_runner_prefix: ${{ vars.NON_NVIDIA_RUNNER_PREFIX }}
+      non_nvidia_runner_prefix: ${{ needs.ephemeral-runner-routing.outputs.runner_label_base }}
       default_test_data_path: ${{ vars.DEFAULT_TEST_DATA_PATH }}
       non_nvidia_test_data_path: ${{ vars.NON_NVIDIA_TEST_DATA_PATH }}
+      sso_users_filename: ${{ vars.SSO_USERS_FILENAME }}
     secrets:
       NVIDIA_MANAGEMENT_ORG_PAT: ${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}
 
@@ -51,6 +64,7 @@ jobs:
     if: |
       needs.pre-flight.outputs.is_ci_workload == 'false'
       && needs.pre-flight.outputs.docs_only == 'false'
+      && needs.pre-flight.outputs.is_merge_group != 'true'
     steps:
       - name: Running CI tests
         run: |
@@ -60,42 +74,64 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
-        python-version: ["3.10", "3.12"]
-        folder: ["backends", "config", "core", "models", "pipelines", "stages-audio", "stages-common", "stages-deduplication", "stages-image", "stages-synthetic", "stages-text", "stages-video", "tasks", "utils"]
+        folder: ["backends", "benchmarking", "config", "core", "metrics", "models", "pipelines", "stages-audio", "stages-common", "stages-deduplication", "stages-image", "stages-interleaved", "stages-math_stages", "stages-synthetic", "stages-text", "stages-video", "eval", "tasks", "utils"]
     needs: [pre-flight, cicd-wait-in-queue]
-    runs-on: ${{ matrix.os }}
-    name: Unit_Test_${{ matrix.folder}}_CPU_python-${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    name: Unit_Test_${{ matrix.folder }}_CPU
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
     environment: nemo-ci
+    permissions:
+      contents: read
     if: |
       (
         success()
         || needs.pre-flight.outputs.is_ci_workload == 'true'
         || needs.pre-flight.outputs.force_run_all == 'true'
+        || needs.pre-flight.outputs.is_merge_group == 'true'
       )
       && !cancelled()
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           submodules: recursive
+          persist-credentials: false
+      - name: Report storage before cleanup
+        run: bash .github/scripts/report_disk_usage.sh
       - name: Free up disk space on Ubuntu
         run: |
           sudo rm -rf /usr/share/dotnet
           sudo rm -rf /opt/ghc
           sudo rm -rf /usr/local/share/boost
-          sudo rm -rf "$AGENT_TOOLSDIRECTORY"
-      - name: Set up uv with Python ${{ matrix.python-version }}
-        uses: astral-sh/setup-uv@v6
-        with:
-          python-version: ${{ matrix.python-version }}
-          enable-cache: false
-      - name: Run tests ${{ matrix.folder }} (CPU)
-        timeout-minutes: 40
+          sudo rm -rf "${AGENT_TOOLSDIRECTORY:?}"
+          # Remove only this unused package through apt, not its system directory.
+          if [[ "$(dpkg-query -W -f='${db:Status-Status}' powershell 2>/dev/null || true)" == installed ]]; then
+            sudo apt-get purge -y --no-auto-remove powershell
+          else
+            echo "PowerShell is not installed; skipping package cleanup."
+          fi
+          sudo apt-get clean
+      - name: Report storage after cleanup
+        if: ${{ !cancelled() }}
+        run: bash .github/scripts/report_disk_usage.sh
+      - name: Install system dependencies for audio tests
+        if: matrix.folder == 'stages-audio'
         run: |
-          uv sync --link-mode copy --locked --extra audio_cpu --extra sdg_cpu --extra text_cpu --extra video_cpu --group test
-          FOLDER="${{ matrix.folder }}"
-          FOLDER="${FOLDER/stages-/stages/}"
-          uv run coverage run --branch --source=nemo_curator -m pytest -v "tests/$FOLDER" -m "not gpu"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Install uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          enable-cache: false
+      - name: Run CPU tests (Python 3.11)
+        timeout-minutes: 40
+        run: bash tests/L0_Unit_Test_CPU.sh "${{ matrix.folder }}" 3.11
+      - name: Run CPU tests (Python 3.13)
+        timeout-minutes: 40
+        run: bash tests/L0_Unit_Test_CPU.sh "${{ matrix.folder }}" 3.13
+      - name: Report storage after CPU tests
+        if: ${{ !cancelled() }}
+        run: bash .github/scripts/report_disk_usage.sh
 
       - name: Generate report
         id: check
@@ -107,7 +143,7 @@ jobs:
           echo "$coverage_report"
           echo "coverage_report=$coverage_report" >> "$GITHUB_OUTPUT"
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: ${{ steps.check.outputs.coverage_report != 'none' }}
         with:
           name: ${{ steps.check.outputs.coverage_report }}
@@ -116,42 +152,102 @@ jobs:
             ./.coverage
           include-hidden-files: true
 
-  cicd-gpu-tests:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - script: L0_Unit_Test_GPU
-            runner: ${{ needs.pre-flight.outputs.runner_prefix }}-gpu-x2
+  cicd-container-build:
     needs: [pre-flight, cicd-wait-in-queue]
-    runs-on: ${{ matrix.runner }}
-    name: ${{ matrix.script }}
-    environment: nemo-ci
     if: |
       (
         success()
         || needs.pre-flight.outputs.is_ci_workload == 'true'
         || needs.pre-flight.outputs.force_run_all == 'true'
+        || needs.pre-flight.outputs.is_merge_group == 'true'
+      )
+      && !cancelled()
+    runs-on: ${{ startsWith(needs.pre-flight.outputs.runner_prefix, 'ephe-v2-') && format('{0}-a{1}', needs.pre-flight.outputs.runner_prefix, github.run_attempt) || needs.pre-flight.outputs.runner_prefix }}
+    environment: nemo-ci
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: main
+        uses: ./.github/actions/build-container
+        with:
+          container-registry: ${{ env.container-registry }}
+          dockerfile-path: "./docker/Dockerfile"
+          repo-name: "Curator"
+
+  cicd-gpu-test-matrix:
+    needs: [pre-flight, cicd-wait-in-queue]
+    runs-on: ubuntu-latest
+    if: |
+      (
+        success()
+        || needs.pre-flight.outputs.is_ci_workload == 'true'
+        || needs.pre-flight.outputs.force_run_all == 'true'
+        || needs.pre-flight.outputs.is_merge_group == 'true'
+      )
+      && !cancelled()
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify all GPU tests are in gpu_test_groups.json
+        run: python3 .github/scripts/check_gpu_test_coverage.py
+      - name: Generate GPU test matrix from config
+        id: set-matrix
+        run: |
+          matrix=$(python3 -c "
+          import json
+          cfg = json.load(open('tests/gpu_test_groups.json'))
+          include = [{'gpu-test-group': g, 'extras': ' '.join(v['extras']), 'test-paths': ' '.join(v['paths'])} for g, v in cfg.items()]
+          print(json.dumps({'include': include}))
+          ")
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  cicd-gpu-tests:
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.cicd-gpu-test-matrix.outputs.matrix) }}
+    needs: [pre-flight, cicd-wait-in-queue, cicd-container-build, cicd-gpu-test-matrix]
+    runs-on: ${{ startsWith(needs.pre-flight.outputs.runner_prefix, 'ephe-v2-') && format('{0}-a{1}', needs.pre-flight.outputs.runner_prefix, github.run_attempt) || needs.pre-flight.outputs.runner_prefix }}
+    name: L0_Unit_Test_GPU-${{ matrix.gpu-test-group }}
+    environment: nemo-ci
+    permissions:
+      contents: read
+    if: |
+      (
+        success()
+        || needs.pre-flight.outputs.is_ci_workload == 'true'
+        || needs.pre-flight.outputs.force_run_all == 'true'
+        || needs.pre-flight.outputs.is_merge_group == 'true'
       )
       && !cancelled()
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           submodules: recursive
+          persist-credentials: false
+
       - name: main
         uses: ./.github/actions/test-template
         with:
-          script: ${{ matrix.script }}
+          script: L0_Unit_Test_GPU
           is_unit_test: "false"
-          has-azure-credentials: "true"
-          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-          PAT: ${{ secrets.PAT }}
-          timeout: 20
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          timeout: 40
           test-data-path: ${{ needs.pre-flight.outputs.test_data_path }}
-          runner: ${{ matrix.runner }}
+          runner: ${{ startsWith(needs.pre-flight.outputs.runner_prefix, 'ephe-v2-') && format('{0}-a{1}', needs.pre-flight.outputs.runner_prefix, github.run_attempt) || needs.pre-flight.outputs.runner_prefix }}
+          container-image: ${{ env.container-registry }}/curator:${{ github.sha }}
+          gpu-test-extras: ${{ matrix.extras }}
+          gpu-test-paths: ${{ matrix.test-paths }}
 
   Nemo_CICD_Test:
     needs:
@@ -165,10 +261,14 @@ jobs:
       )
       && !cancelled()
     runs-on: ubuntu-latest
-    permissions: write-all
+    permissions:
+      actions: read
+      contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Get workflow result
         id: result
@@ -190,7 +290,9 @@ jobs:
           # Output the final status
           echo "code=$RESULT" | tee -a $GITHUB_OUTPUT
       - name: Checkout for GH CLI
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Remove label if not cancelled
         if: |
@@ -207,7 +309,7 @@ jobs:
           steps.result.outputs.code == 'success'
           && github.event_name == 'pull_request'
           && env.SLACK_WEBHOOK != ''
-        uses: peter-evans/create-or-update-comment@v4
+        uses: peter-evans/create-or-update-comment@71345be0265236311c031f5c7866368bd1eff043 # v4
         env:
           SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK }}
           REPOSITORY: ${{ github.repository }}
@@ -257,17 +359,28 @@ jobs:
         || needs.Nemo_CICD_Test.result == 'success'
       )
       && !cancelled()
+    permissions:
+      contents: read
     strategy:
+      fail-fast: false
       matrix:
         flag: [unit-test, e2e]
     steps:
+      - name: Get PR info
+        id: get-pr-info
+        if: startsWith(github.ref, 'refs/heads/pull-request/')
+        uses: nv-gha-runners/get-pr-info@090577647b8ddc4e06e809e264f7881650ecdccf # main
+
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Download coverage reports of current branch
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           pattern: coverage-${{ matrix.flag }}-*
+          path: coverage-downloads
 
       - name: Get total coverage of current branch
         shell: bash -x -e -u -o pipefail {0}
@@ -275,21 +388,29 @@ jobs:
         run: |
           pip install coverage[toml]
           ls -al .
-          ls -al coverage-*/
-          coverage combine --keep $(ls coverage-*/.coverage)
+          if ! [ -d coverage-downloads ] || [ -z "$(ls -A coverage-downloads)" ]; then
+            echo "No coverage artifacts found for ${{ matrix.flag }}, skipping."
+            exit 0
+          fi
+          ls -al coverage-downloads/
+          coverage combine --keep $(find coverage-downloads -name '.coverage')
           coverage report -i
-          rm -rf coverage-*
+          coverage xml
+          rm -rf coverage-downloads
           ls -al
 
       - name: Upload coverage reports to Codecov
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           verbose: true
           flags: ${{ matrix.flag }}
+          fail_ci_if_error: true
+          base_sha: ${{ github.event.merge_group.base_sha || fromJSON(steps.get-pr-info.outputs.pr-info || '{}').base.sha }}
+          override_commit: ${{ github.event.merge_group.head_sha }}
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: coverage-${{ matrix.flag }}-aggregated
           path: |
@@ -298,10 +419,26 @@ jobs:
 
   codecov-placeholder:
     name: codecov/patch
-    needs: [pre-flight]
-    if: needs.pre-flight.outputs.docs_only == 'true'
+    needs: [pre-flight, Nemo_CICD_Test, Coverage]
+    # Merge groups have no single PR patch; require the tests and coverage uploads instead.
+    if: |
+      always()
+      && !cancelled()
+      && needs.pre-flight.result == 'success'
+      && (
+        needs.pre-flight.outputs.docs_only == 'true'
+        || needs.pre-flight.outputs.is_merge_group == 'true'
+      )
     runs-on: ubuntu-latest
     steps:
-      - name: codecov_placeholder
+      - name: Check coverage requirements
+        env:
+          DOCS_ONLY: ${{ needs.pre-flight.outputs.docs_only }}
+          TEST_RESULT: ${{ needs.Nemo_CICD_Test.result }}
+          COVERAGE_RESULT: ${{ needs.Coverage.result }}
         run: |
-          echo "This is a placeholder status check for when no tests are ran but the codecov status is expected"
+          if [[ "$DOCS_ONLY" != "true" && ("$TEST_RESULT" != "success" || "$COVERAGE_RESULT" != "success") ]]; then
+            echo "Merge-group tests and coverage uploads must both succeed."
+            exit 1
+          fi
+          echo "Coverage requirements satisfied for this merge group or documentation-only change."

@@ -1,4 +1,4 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -14,20 +14,23 @@
 
 from __future__ import annotations
 
+import json
 import os
 import posixpath
+import tarfile
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import fsspec
 from fsspec.core import get_filesystem_class, split_protocol
+from fsspec.implementations.local import LocalFileSystem
 from fsspec.utils import infer_storage_options
 from loguru import logger
 
+from nemo_curator.utils.atomic_io import write_json_atomically
 from nemo_curator.utils.client_utils import is_remote_url
 
 if TYPE_CHECKING:
-    import tarfile
     from collections.abc import Iterable
 
     import pandas as pd
@@ -39,11 +42,37 @@ FILETYPE_TO_DEFAULT_EXTENSIONS = {
 }
 
 
+def get_default_file_extensions(input_filetype: str) -> list[str]:
+    """Return default file extensions for an input file type."""
+    file_extensions = FILETYPE_TO_DEFAULT_EXTENSIONS.get(input_filetype)
+    if file_extensions is None:
+        msg = f"Unsupported filetype: {input_filetype}"
+        raise ValueError(msg)
+    return file_extensions
+
+
 def get_fs(path: str, storage_options: dict[str, str] | None = None) -> fsspec.AbstractFileSystem:
     if not storage_options:
         storage_options = {}
     protocol, path = split_protocol(path)
     return get_filesystem_class(protocol)(**storage_options)
+
+
+def read_json_file(path: str, fs: fsspec.AbstractFileSystem) -> dict[str, Any]:
+    """Read JSON from an fsspec filesystem."""
+    return json.loads(fs.read_text(path, encoding="utf-8"))
+
+
+def write_json_file(path: str, payload: dict[str, Any], fs: fsspec.AbstractFileSystem) -> None:
+    """Write JSON through fsspec, atomically for local filesystems."""
+    if isinstance(fs, LocalFileSystem):
+        write_json_atomically(Path(path), payload)
+        return
+
+    parent = posixpath.dirname(path)
+    if parent:
+        fs.makedirs(parent, exist_ok=True)
+    fs.write_text(path, f"{json.dumps(payload, sort_keys=True)}\n", encoding="utf-8")
 
 
 def is_not_empty(
@@ -182,7 +211,12 @@ def _gather_file_records(  # noqa: PLR0913
     records = []
 
     for root in roots:
-        if fs.isdir(root):
+        # One lookup per root: on object stores isdir(), exists() and info() are each a separate round trip.
+        try:
+            root_info = fs.info(root)
+        except (FileNotFoundError, NotADirectoryError):  # NotADirectoryError: a path below a file
+            continue
+        if root_info.get("type") == "directory":
             listing = fs.find(
                 root,
                 maxdepth=None if recurse_subdirectories else 1,
@@ -194,10 +228,8 @@ def _gather_file_records(  # noqa: PLR0913
             else:
                 entries = [(p, None) for p in listing]
 
-        elif fs.exists(root):
-            entries = [(root, fs.info(root).get("size") if include_size else None)]
         else:
-            entries = []
+            entries = [(root, root_info.get("size") if include_size else None)]
 
         for raw_path, raw_size in entries:
             if (allowed_exts is None) or (_gather_extention(raw_path) in allowed_exts):
@@ -234,12 +266,13 @@ def get_all_file_paths_under(
     )
 
 
-def get_all_file_paths_and_size_under(
+def get_all_file_paths_and_size_under(  # noqa: PLR0913
     path: str,
     recurse_subdirectories: bool = False,
     keep_extensions: str | list[str] | None = None,
     storage_options: dict[str, str] | None = None,
     fs: fsspec.AbstractFileSystem | None = None,
+    sort_by_size: bool = True,
 ) -> list[tuple[str, int]]:
     """
     Get all file paths and their sizes under a given path.
@@ -249,10 +282,12 @@ def get_all_file_paths_and_size_under(
         keep_extensions: The extensions to keep.
         storage_options: The storage options to use.
         fs: The filesystem to use.
+        sort_by_size: Whether to sort the files by size.
+            If False, the files will be sorted by path instead.
     Returns:
         A list of tuples (file_path, file_size).
     """
-    # sort by size
+    # sort by size or path
     return sorted(
         [
             (p, int(s))
@@ -260,7 +295,7 @@ def get_all_file_paths_and_size_under(
                 path, recurse_subdirectories, keep_extensions, storage_options, fs, include_size=True
             )
         ],
-        key=lambda x: x[1],
+        key=lambda x: x[1] if sort_by_size else x[0],
     )
 
 
@@ -343,15 +378,18 @@ def check_output_mode(
     fs.makedirs(path, exist_ok=True)
 
 
-def infer_dataset_name_from_path(path: str) -> str:
+def infer_dataset_name_from_path(path: str, *, path_kind: Literal["file", "directory"] = "file") -> str:
     """Infer a dataset name from a path, handling both local and cloud storage paths.
     Args:
         path: Local path or cloud storage URL (e.g. s3://, abfs://)
+        path_kind: Whether ``path`` identifies a file or directory.
     Returns:
         Inferred dataset name from the path
     """
     # Split protocol and path for cloud storage
     protocol, pure_path = split_protocol(path)
+    if path_kind == "directory":
+        return posixpath.basename(pure_path.rstrip("/")).lower()
     if protocol is None:
         # Local path handling
         first_file = Path(path)
@@ -410,6 +448,14 @@ def _is_safe_path(path: str, base_path: str) -> bool:
     return os.path.commonpath([full_path, base_path]) == base_path
 
 
+def _checked_tar_data_filter(member: tarfile.TarInfo, destination: str) -> tarfile.TarInfo | None:
+    try:
+        return tarfile.data_filter(member, destination)
+    except tarfile.FilterError as exc:
+        # ValueError cannot be suppressed by TarFile.errorlevel=0.
+        raise ValueError(str(exc)) from exc
+
+
 def tar_safe_extract(tar: tarfile.TarFile, path: str) -> None:
     """
     Safely extract a tar file, preventing path traversal attacks.
@@ -419,8 +465,14 @@ def tar_safe_extract(tar: tarfile.TarFile, path: str) -> None:
         path: The destination path for extraction
 
     Raises:
-        ValueError: If any member has an unsafe path
+        ValueError: If any member has an unsafe path, link, or file type
+        RuntimeError: If the interpreter lacks patched tarfile data filters
     """
+    # LinkFallbackError identifies security backports that also filter link fallback extraction.
+    if not hasattr(tarfile, "data_filter") or not hasattr(tarfile, "LinkFallbackError"):
+        msg = "Safe tar extraction requires patched tarfile.data_filter and LinkFallbackError support"
+        raise RuntimeError(msg)
+
     for member in tar.getmembers():
         # Check for absolute paths
         if os.path.isabs(member.name):
@@ -446,5 +498,84 @@ def tar_safe_extract(tar: tarfile.TarFile, path: str) -> None:
                 msg = f"Symlink target outside extraction directory: {member.name} -> {member.linkname}"
                 raise ValueError(msg)
 
-        # Extract the member
-        tar.extract(member, path)
+        # extractall also propagates the filter to link fallback extraction.
+        tar.extractall(path, members=[member], filter=_checked_tar_data_filter)  # noqa: S202
+
+
+def parse_bytes_string_to_int(size: float | str) -> int:
+    """
+    Taken from dask.utils.parse_bytes
+    https://github.com/dask/dask/blob/3801bedc7c71c83f37e836af71f740974c0434b3/dask/utils.py#L1585
+    Parse byte string to numbers.
+
+    >>> parse_bytes('100')
+    100
+    >>> parse_bytes('100 MB')
+    100000000
+    >>> parse_bytes('100M')
+    100000000
+    >>> parse_bytes('5kB')
+    5000
+    >>> parse_bytes('5.4 kB')
+    5400
+    >>> parse_bytes('1kiB')
+    1024
+    >>> parse_bytes('1e6')
+    1000000
+    >>> parse_bytes('1e6 kB')
+    1000000000
+    >>> parse_bytes('MB')
+    1000000
+    >>> parse_bytes(123)
+    123
+    >>> parse_bytes('5 foos')
+    Traceback (most recent call last):
+        ...
+    ValueError: Could not interpret 'foos' as a byte unit
+    """
+    byte_sizes = {
+        "kB": 10**3,
+        "MB": 10**6,
+        "GB": 10**9,
+        "TB": 10**12,
+        "PB": 10**15,
+        "KiB": 2**10,
+        "MiB": 2**20,
+        "GiB": 2**30,
+        "TiB": 2**40,
+        "PiB": 2**50,
+        "B": 1,
+        "": 1,
+    }
+    byte_sizes = {k.lower(): v for k, v in byte_sizes.items()}
+    byte_sizes.update({k[0]: v for k, v in byte_sizes.items() if k and "i" not in k})
+    byte_sizes.update({k[:-1]: v for k, v in byte_sizes.items() if k and "i" in k})
+
+    if isinstance(size, (int, float)):
+        return int(size)
+    size = size.replace(" ", "")
+    if not any(char.isdigit() for char in size):
+        size = "1" + size
+
+    for i in range(len(size) - 1, -1, -1):
+        if not size[i].isalpha():
+            break
+    index = i + 1
+
+    prefix = size[:index]
+    suffix = size[index:]
+
+    try:
+        n = float(prefix)
+    except ValueError as e:
+        msg = f"Could not interpret '{prefix}' as a number"
+        raise ValueError(msg) from e
+
+    try:
+        multiplier = byte_sizes[suffix.lower()]
+    except KeyError as e:
+        msg = f"Could not interpret '{suffix}' as a byte unit"
+        raise ValueError(msg) from e
+
+    result = n * multiplier
+    return int(result)

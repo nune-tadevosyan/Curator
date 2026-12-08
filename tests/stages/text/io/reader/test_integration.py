@@ -20,7 +20,7 @@ from typing import Any, Literal
 import pandas as pd
 import pytest
 
-from nemo_curator.backends.experimental.ray_data import RayDataExecutor
+from nemo_curator.backends.ray_data import RayDataExecutor
 from nemo_curator.backends.xenna import XennaExecutor
 from nemo_curator.pipeline import Pipeline
 from nemo_curator.stages.deduplication.id_generator import (
@@ -30,6 +30,7 @@ from nemo_curator.stages.deduplication.id_generator import (
 )
 from nemo_curator.stages.text.io.reader.jsonl import JsonlReader
 from nemo_curator.tasks import DocumentBatch
+from tests.stages.text.io.utils import normalize_string_dtypes
 
 # File format configurations
 FILE_FORMAT_CONFIGS = {
@@ -44,8 +45,7 @@ FILE_FORMAT_CONFIGS = {
 def _write_jsonl_file(file_path: Path, file_data: list[dict[str, Any]]) -> None:
     """Write data to a JSONL file."""
     with open(file_path, "w") as f:
-        for record in file_data:
-            f.write(json.dumps(record) + "\n")
+        f.writelines(json.dumps(record) + "\n" for record in file_data)
 
 
 def _write_parquet_file(file_path: Path, file_data: list[dict[str, Any]]) -> None:
@@ -206,7 +206,10 @@ class TestReaderIntegrationWithoutIdGenerator:
         actual_sorted = combined_df.sort_values("text").reset_index(drop=True)
 
         # Compare DataFrames
-        pd.testing.assert_frame_equal(expected_sorted, actual_sorted)
+        pd.testing.assert_frame_equal(
+            normalize_string_dtypes(expected_sorted),
+            normalize_string_dtypes(actual_sorted),
+        )
 
     def test_total_record_count(self, test_config: "TestReaderIntegrationWithoutIdGenerator"):
         """Test that total number of records matches expected."""
@@ -333,7 +336,10 @@ class TestReaderIntegrationWithIdGenerator:
         actual_sorted = content_df.sort_values("text").reset_index(drop=True)
 
         # Compare DataFrames
-        pd.testing.assert_frame_equal(expected_sorted, actual_sorted)
+        pd.testing.assert_frame_equal(
+            normalize_string_dtypes(expected_sorted),
+            normalize_string_dtypes(actual_sorted),
+        )
 
     def test_total_record_count_with_ids(self, test_config: "TestReaderIntegrationWithIdGenerator"):
         """Test that total number of records matches expected."""

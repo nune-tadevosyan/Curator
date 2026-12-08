@@ -27,13 +27,13 @@ from typing import Any
 from loguru import logger
 from utils import setup_executor, write_benchmark_results
 
-from nemo_curator.core.client import RayClient
 from nemo_curator.pipeline import Pipeline
 from nemo_curator.stages.file_partitioning import FilePartitioningStage
 from nemo_curator.stages.image.embedders.clip_embedder import ImageEmbeddingStage
 from nemo_curator.stages.image.filters.aesthetic_filter import ImageAestheticFilterStage
 from nemo_curator.stages.image.io.image_reader import ImageReaderStage
 from nemo_curator.stages.image.io.image_writer import ImageWriterStage
+from nemo_curator.tasks.utils import TaskPerfUtils
 
 
 def create_image_curation_pipeline(args: argparse.Namespace) -> Pipeline:
@@ -43,45 +43,56 @@ def create_image_curation_pipeline(args: argparse.Namespace) -> Pipeline:
     pipeline = Pipeline(name="image_curation", description="Curate images with embeddings and quality scoring")
 
     # Stage 0: Partition tar files for parallel processing
-    pipeline.add_stage(FilePartitioningStage(
-        file_paths=args.input_wds_dataset_dir,
-        files_per_partition=args.tar_files_per_partition,
-        file_extensions=[".tar"],
-    ))
+    pipeline.add_stage(
+        FilePartitioningStage(
+            file_paths=args.input_wds_dataset_dir,
+            files_per_partition=args.tar_files_per_partition,
+            file_extensions=[".tar"],
+            limit=args.input_partition_limit,
+        )
+    )
 
     # Stage 1: Read images from webdataset tar files (now runs in parallel)
-    pipeline.add_stage(ImageReaderStage(
-        dali_batch_size=args.batch_size,
-        verbose=args.verbose,  # Force verbose to see debug info
-        num_threads=args.reader_num_threads,  # More threads for I/O
-        num_gpus_per_worker=args.reader_gpus_per_worker,
-    ))
+    pipeline.add_stage(
+        ImageReaderStage(
+            dali_batch_size=args.batch_size,
+            verbose=args.verbose,  # Force verbose to see debug info
+            num_threads=args.reader_num_threads,  # More threads for I/O
+            num_gpus_per_worker=args.reader_gpus_per_worker,
+        )
+    )
 
     # Stage 2: Generate CLIP embeddings for images
-    pipeline.add_stage(ImageEmbeddingStage(
-        model_dir=args.model_dir,
-        num_gpus_per_worker=args.embedding_gpus_per_worker,
-        model_inference_batch_size=args.embedding_batch_size,
-        remove_image_data=False,
-        verbose=args.verbose,
-    ))
+    pipeline.add_stage(
+        ImageEmbeddingStage(
+            model_dir=args.model_dir,
+            num_gpus_per_worker=args.embedding_gpus_per_worker,
+            model_inference_batch_size=args.embedding_batch_size,
+            remove_image_data=False,
+            verbose=args.verbose,
+        )
+    )
 
     # Stage 3: Generate aesthetic quality scores and filter
-    pipeline.add_stage(ImageAestheticFilterStage(
-        model_dir=args.model_dir,
-        num_gpus_per_worker=args.aesthetic_gpus_per_worker,
-        model_inference_batch_size=args.aesthetic_batch_size,
-        score_threshold=args.aesthetic_threshold,
-        verbose=args.verbose,
-    ))
+    pipeline.add_stage(
+        ImageAestheticFilterStage(
+            model_dir=args.model_dir,
+            num_gpus_per_worker=args.aesthetic_gpus_per_worker,
+            model_inference_batch_size=args.aesthetic_batch_size,
+            score_threshold=args.aesthetic_threshold,
+            verbose=args.verbose,
+        )
+    )
 
     # Stage 4: Write down to disk
-    pipeline.add_stage(ImageWriterStage(
-        output_dir=args.output_dataset_dir,
-        images_per_tar=args.images_per_tar,
-        remove_image_data=True,
-        verbose=args.verbose,
-    ))
+    pipeline.add_stage(
+        ImageWriterStage(
+            output_dir=args.output_dataset_dir,
+            images_per_tar=args.images_per_tar,
+            remove_image_data=True,
+            verbose=args.verbose,
+        )
+    )
 
     return pipeline
 
@@ -98,6 +109,7 @@ def run_image_pipeline_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     logger.info(f"Output dataset directory: {output_dir}")
     logger.info(f"Model directory: {args.model_dir}")
     logger.info(f"Tar files per partition: {args.tar_files_per_partition}")
+    logger.info(f"Input partition limit: {args.input_partition_limit}")
     logger.info(f"Task batch size: {args.batch_size}")
     logger.info(f"Embedding batch size: {args.embedding_batch_size}")
     logger.info(f"Aesthetic threshold: {args.aesthetic_threshold}")
@@ -115,24 +127,33 @@ def run_image_pipeline_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         output_tasks = pipeline.run(executor)
         run_time_taken = time.perf_counter() - run_start_time
 
-        # Calculate metrics from output tasks
-        # Count total images processed (sum of images in each ImageBatch)
-        num_images_processed = sum(
-            len(task.data) for task in output_tasks if task.data is not None
+        task_metrics = TaskPerfUtils.aggregate_task_metrics(output_tasks, prefix="task")
+        num_images_written = sum(int(task._metadata.get("num_images", 0)) for task in output_tasks)
+        num_output_files = sum(len(task.data) for task in output_tasks if task.data is not None)
+        # ImageWriterStage returns FileGroupTasks, so len(task.data) counts output
+        # files rather than images. The embedding stage is the first stage whose
+        # item count represents every decoded input image, including images later
+        # removed by the aesthetic filter.
+        num_images_processed = int(
+            task_metrics.get("task_image_embedding_num_items_processed_sum", num_images_written)
         )
 
         logger.success(f"Benchmark completed in {run_time_taken:.2f}s")
         logger.success(f"Processed {num_images_processed} images")
+        logger.success(f"Wrote {num_images_written} images across {num_output_files} files")
         logger.success(f"Output tasks: {len(output_tasks)}")
         success = True
 
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         error_traceback = traceback.format_exc()
         logger.error(f"Benchmark failed: {e}")
         logger.debug(f"Full traceback:\n{error_traceback}")
         output_tasks = []
         run_time_taken = time.perf_counter() - run_start_time
         num_images_processed = 0
+        num_images_written = 0
+        num_output_files = 0
+        task_metrics = {}
         success = False
 
     return {
@@ -143,6 +164,7 @@ def run_image_pipeline_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             "benchmark_results_path": str(args.benchmark_results_path),
             "model_dir": args.model_dir,
             "tar_files_per_partition": args.tar_files_per_partition,
+            "input_partition_limit": args.input_partition_limit,
             "batch_size": args.batch_size,
             "embedding_batch_size": args.embedding_batch_size,
             "embedding_gpus_per_worker": args.embedding_gpus_per_worker,
@@ -155,8 +177,11 @@ def run_image_pipeline_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             "is_success": success,
             "time_taken_s": run_time_taken,
             "num_images_processed": num_images_processed,
+            "num_images_written": num_images_written,
+            "num_output_files": num_output_files,
             "num_output_tasks": len(output_tasks),
             "throughput_images_per_sec": num_images_processed / run_time_taken if run_time_taken > 0 else 0,
+            **task_metrics,
         },
         "tasks": output_tasks,
     }
@@ -164,9 +189,6 @@ def run_image_pipeline_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
 def main() -> int:
     """Main entry point for image pipeline benchmark."""
-    ray_client = RayClient()
-    ray_client.start()
-
     parser = argparse.ArgumentParser(
         description="Image curation pipeline benchmark with embedding generation and quality scoring"
     )
@@ -187,16 +209,10 @@ def main() -> int:
 
     # Dataset arguments
     parser.add_argument(
-        "--input-wds-dataset-dir",
-        type=str,
-        required=True,
-        help="Directory containing the input webdataset"
+        "--input-wds-dataset-dir", type=str, required=True, help="Directory containing the input webdataset"
     )
     parser.add_argument(
-        "--output-dataset-dir",
-        type=str,
-        required=True,
-        help="Directory to save the resulting webdataset"
+        "--output-dataset-dir", type=str, required=True, help="Directory to save the resulting webdataset"
     )
 
     # Image reader arguments
@@ -204,107 +220,76 @@ def main() -> int:
         "--tar-files-per-partition",
         type=int,
         default=1,
-        help="Number of tar files to process per partition (controls parallelism) for FilePartitioningStage"
+        help="Number of tar files to process per partition (controls parallelism) for FilePartitioningStage",
     )
     parser.add_argument(
-        "--batch-size",
+        "--input-partition-limit",
         type=int,
-        default=100,
-        help="Number of images per ImageBatch for the reader stage"
+        default=None,
+        help="Maximum number of input file partitions to process (default: all)",
+    )
+    parser.add_argument(
+        "--batch-size", type=int, default=100, help="Number of images per ImageBatch for the reader stage"
     )
 
     # General arguments
     parser.add_argument(
-        "--model-dir",
-        type=str,
-        required=True,
-        help="Path to model directory containing all model weights"
+        "--model-dir", type=str, required=True, help="Path to model directory containing all model weights"
     )
-    parser.add_argument(
-        "--verbose",
-        action="store_true",
-        default=False,
-        help="Enable verbose logging for all stages"
-    )
+    parser.add_argument("--verbose", action="store_true", default=False, help="Enable verbose logging for all stages")
 
     # Image reader arguments
+    parser.add_argument("--reader-num-threads", type=int, default=16, help="Number of threads for image reading")
     parser.add_argument(
-        "--reader-num-threads",
-        type=int,
-        default=16,
-        help="Number of threads for image reading"
-    )
-    parser.add_argument(
-        "--reader-gpus-per-worker",
-        type=float,
-        default=0.25,
-        help="GPU allocation per worker for image reading"
+        "--reader-gpus-per-worker", type=float, default=0.25, help="GPU allocation per worker for image reading"
     )
 
     # Embedding stage arguments
-    parser.add_argument(
-        "--embedding-batch-size",
-        type=int,
-        default=32,
-        help="Batch size for embedding generation"
-    )
+    parser.add_argument("--embedding-batch-size", type=int, default=32, help="Batch size for embedding generation")
     parser.add_argument(
         "--embedding-gpus-per-worker",
         type=float,
         default=0.25,
-        help="GPU allocation per worker for embedding generation"
+        help="GPU allocation per worker for embedding generation",
     )
 
     # Aesthetic scoring arguments
+    parser.add_argument("--aesthetic-batch-size", type=int, default=32, help="Batch size for aesthetic scoring")
     parser.add_argument(
-        "--aesthetic-batch-size",
-        type=int,
-        default=32,
-        help="Batch size for aesthetic scoring"
-    )
-    parser.add_argument(
-        "--aesthetic-gpus-per-worker",
-        type=float,
-        default=0.25,
-        help="GPU allocation per worker for aesthetic scoring"
+        "--aesthetic-gpus-per-worker", type=float, default=0.25, help="GPU allocation per worker for aesthetic scoring"
     )
     parser.add_argument(
         "--aesthetic-threshold",
         type=float,
         default=0.5,
-        help="Aesthetic score threshold for filtering (images below this score will be filtered out)"
+        help="Aesthetic score threshold for filtering (images below this score will be filtered out)",
     )
 
     # Output dataset arguments
     parser.add_argument(
-        "--images-per-tar",
-        type=int,
-        default=100,
-        help="Number of images per tar file in output dataset"
+        "--images-per-tar", type=int, default=100, help="Number of images per tar file in output dataset"
     )
 
+    parser.add_argument(
+        "--save-tasks", action=argparse.BooleanOptionalAction, default=True, help="Save completed tasks in tasks.pkl"
+    )
     args = parser.parse_args()
+    save_tasks = vars(args).pop("save_tasks")
 
     logger.info("=== Image Pipeline Benchmark Starting ===")
     logger.info(f"Arguments: {vars(args)}")
 
+    results = {
+        "params": vars(args),
+        "metrics": {
+            "is_success": False,
+        },
+        "tasks": [],
+    }
     try:
         results = run_image_pipeline_benchmark(args)
-
-    except Exception as e:  # noqa: BLE001
-        error_traceback = traceback.format_exc()
-        print(f"Benchmark failed: {e}")
-        logger.debug(f"Full traceback:\n{error_traceback}")
-        results = {
-            "params": vars(args),
-            "metrics": {
-                "is_success": False,
-            },
-            "tasks": [],
-        }
     finally:
-        write_benchmark_results(results, args.benchmark_results_path)
-        ray_client.stop()
+        write_benchmark_results(results, args.benchmark_results_path, save_tasks=save_tasks)
 
     # Return proper exit code based on success
     return 0 if results["metrics"]["is_success"] else 1

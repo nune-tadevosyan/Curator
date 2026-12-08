@@ -14,20 +14,26 @@
 
 # ruff: noqa: PLR0913
 
-"""NeMo Data Designer (NDD) benchmarking script.
+"""Nemotron-CC SDG benchmark.
 
-Benchmarks synthetic data generation via NDD using the NVIDIA NIM cloud API.
+Generates SDG for CommonCrawl documents via WikipediaParaphrasingStage backed by
+an InferenceServer (ray-serve or dynamo) or nvidia-nim.
 
-Usage from the benchmarking orchestrator (run.py) -- see ndd.yaml for the
-full configuration.  Can also be run standalone:
-
-    python ndd_benchmark.py \
-        --benchmark-results-path /tmp/results \
-        --input-path ./data/ndd \
-        --output-path /tmp/ndd_output \
-        --model-type nvidia-nim \
-        --model-id openai/gpt-oss-20b \
-        --executor ray_data
+Key args:
+  --inference-server-type  ray-serve | dynamo | nvidia-nim
+  --engine-kwargs          JSON vLLM kwargs, e.g. '{"tensor_parallel_size": 4}'
+  --autoscaling-config     JSON Ray Serve autoscaling, e.g. '{"min_replicas": 1, "max_replicas": 8}'
+                           For ``dynamo``, autoscaling is unsupported: ``min_replicas`` must
+                           equal ``max_replicas`` and is used as a static ``num_replicas``.
+  --model-path             Optional absolute path to a local model snapshot dir. When set
+                           (ray-serve/dynamo only), used as ``model_identifier`` so vLLM
+                           loads weights from disk; ``--model-id`` is still used as the
+                           served model name in /v1/models. Ignored for ``nvidia-nim``.
+  --tiktoken-cache-dir     Optional absolute path to a pre-populated tiktoken/harmony vocab
+                           cache dir (ray-serve/dynamo only). Avoids downloading gpt-oss's
+                           harmony encoding from Azure blob storage at startup.
+  --health-check-timeout-s Seconds to wait for the model server to become ready
+                           (ray-serve/dynamo only). Defaults to 300s if unset.
 """
 
 import argparse
@@ -36,172 +42,156 @@ import time
 from pathlib import Path
 from typing import Any
 
-import data_designer.config as dd
+from inference_server_utils import parse_json_object, start_inference_server, static_num_replicas
 from loguru import logger
-from utils import setup_executor, write_benchmark_results
+from utils import load_dataset_files, setup_executor, write_benchmark_results
 
 from nemo_curator.pipeline import Pipeline
-from nemo_curator.stages.synthetic.nemo_data_designer.data_designer import DataDesignerStage
+from nemo_curator.stages.synthetic.nemotron_cc.nemo_data_designer.nemotron_cc import WikipediaParaphrasingStage
 from nemo_curator.stages.text.io.reader.jsonl import JsonlReader
 from nemo_curator.stages.text.io.writer.jsonl import JsonlWriter
 from nemo_curator.tasks.utils import TaskPerfUtils
-from nemo_curator.utils.file_utils import get_all_file_paths_under
-
-# ---------------------------------------------------------------------------
-# Data Designer config builder
-# ---------------------------------------------------------------------------
 
 
-def _build_config(model_id: str) -> dd.DataDesignerConfigBuilder:
-    """Build the DataDesigner config for the medical-notes generation task."""
-    model_alias = model_id
-
-    model_configs = [
-        dd.ModelConfig(
-            alias=model_alias,
-            model=model_id,
-            provider="nvidia",
-            skip_health_check=False,
-            inference_parameters=dd.ChatCompletionInferenceParams(
-                temperature=1.0,
-                top_p=1.0,
-                max_tokens=2048,
-            ),
-        ),
-    ]
-
-    config_builder = dd.DataDesignerConfigBuilder(model_configs=model_configs)
-
-    # -- Sampler columns ------------------------------------------------
-    config_builder.add_column(
-        dd.SamplerColumnConfig(
-            name="patient_sampler",
-            sampler_type=dd.SamplerType.PERSON_FROM_FAKER,
-            params=dd.PersonFromFakerSamplerParams(),
-        )
-    )
-    config_builder.add_column(
-        dd.SamplerColumnConfig(
-            name="doctor_sampler",
-            sampler_type=dd.SamplerType.PERSON_FROM_FAKER,
-            params=dd.PersonFromFakerSamplerParams(),
-        )
-    )
-    config_builder.add_column(
-        dd.SamplerColumnConfig(
-            name="patient_id",
-            sampler_type=dd.SamplerType.UUID,
-            params=dd.UUIDSamplerParams(prefix="PT-", short_form=True, uppercase=True),
-        )
-    )
-
-    # -- Expression columns ---------------------------------------------
-    config_builder.add_column(dd.ExpressionColumnConfig(name="first_name", expr="{{ patient_sampler.first_name}}"))
-    config_builder.add_column(dd.ExpressionColumnConfig(name="last_name", expr="{{ patient_sampler.last_name }}"))
-    config_builder.add_column(dd.ExpressionColumnConfig(name="dob", expr="{{ patient_sampler.birth_date }}"))
-    config_builder.add_column(
-        dd.SamplerColumnConfig(
-            name="symptom_onset_date",
-            sampler_type=dd.SamplerType.DATETIME,
-            params=dd.DatetimeSamplerParams(start="2024-01-01", end="2024-12-31"),
-        )
-    )
-    config_builder.add_column(
-        dd.SamplerColumnConfig(
-            name="date_of_visit",
-            sampler_type=dd.SamplerType.TIMEDELTA,
-            params=dd.TimeDeltaSamplerParams(dt_min=1, dt_max=30, reference_column_name="symptom_onset_date"),
-        )
-    )
-    config_builder.add_column(dd.ExpressionColumnConfig(name="physician", expr="Dr. {{ doctor_sampler.last_name }}"))
-
-    # -- LLM column -----------------------------------------------------
-    config_builder.add_column(
-        dd.LLMTextColumnConfig(
-            name="physician_notes",
-            prompt="""\
-You are a primary-care physician who just had an appointment with {{ first_name }} {{ last_name }},
-who has been struggling with symptoms from {{ diagnosis }} since {{ symptom_onset_date }}.
-The date of today's visit is {{ date_of_visit }}.
-
-{{ patient_summary }}
-
-Write careful notes about your visit with {{ first_name }},
-as Dr. {{ doctor_sampler.first_name }} {{ doctor_sampler.last_name }}.
-
-Format the notes as a busy doctor might.
-Respond with only the notes, no other text.
-""",
-            model_alias=model_alias,
-        )
-    )
-
-    return config_builder
-
-
-# ---------------------------------------------------------------------------
-# Benchmark runner
-# ---------------------------------------------------------------------------
-
-
-def run_ndd_benchmark(
-    model_type: str,
+def run_nemotron_cc_sdg_benchmark(  # noqa: PLR0915
+    inference_server_type: str,
     model_id: str,
     input_path: str,
     output_path: str,
     executor: str,
-    num_files: int | None,
+    dataset_size_gb: float,
+    engine_kwargs: dict[str, Any] | None = None,
+    autoscaling_config: dict[str, Any] | None = None,
+    model_path: str | None = None,
+    tiktoken_cache_dir: str | None = None,
+    health_check_timeout_s: int | None = None,
     **kwargs,  # noqa: ARG001
 ) -> dict[str, Any]:
-    """Run the NDD benchmark and collect metrics."""
+    """Run the Nemotron-CC SDG benchmark and collect metrics."""
     input_path = Path(input_path)
     output_path = Path(output_path).absolute()
     output_path.mkdir(parents=True, exist_ok=True)
 
-    logger.info(f"Model type: {model_type}")
+    logger.info(f"Inference server type: {inference_server_type}")
     logger.info(f"Model ID: {model_id}")
     logger.info(f"Input path: {input_path}")
     logger.info(f"Output path: {output_path}")
     logger.info(f"Executor: {executor}")
+    logger.info(f"Dataset size: {dataset_size_gb} GB")
 
-    # Resolve input files using Curator utility
-    input_files = get_all_file_paths_under(str(input_path), keep_extensions="jsonl")
-    if num_files is not None and num_files > 0:
-        logger.info(f"Using {num_files} of {len(input_files)} input files")
-        input_files = input_files[:num_files]
+    input_files = load_dataset_files(input_path, dataset_size_gb, keep_extensions="jsonl")
 
-    # -- Environment setup: nvidia-nim requires NVIDIA_API_KEY ----------
-    if not os.environ.get("NVIDIA_API_KEY"):
-        msg = "NVIDIA_API_KEY must be set for nvidia-nim model type"
-        raise OSError(msg)
+    import data_designer.config as dd
 
-    # -- Build config and run pipeline ----------------------------------
-    config_builder = _build_config(model_id)
+    inference_server = None
+    model_providers = None
+    serve_startup_s = 0.0
+
+    if inference_server_type in ("ray-serve", "dynamo"):
+        logger.info(f"Starting local {inference_server_type} InferenceServer with engine_kwargs={engine_kwargs}")
+        serve_start = time.perf_counter()
+        num_replicas = static_num_replicas(autoscaling_config) if inference_server_type == "dynamo" else 1
+        ray_serve_deployment_config = (
+            {"autoscaling_config": autoscaling_config or {"min_replicas": 1, "max_replicas": 1}}
+            if inference_server_type == "ray-serve"
+            else None
+        )
+        inference_server = start_inference_server(
+            backend=inference_server_type,
+            model_id=model_id,
+            model_path=model_path,
+            num_replicas=num_replicas,
+            engine_kwargs=engine_kwargs,
+            model_runtime_env=(
+                {"env_vars": {"TIKTOKEN_RS_CACHE_DIR": tiktoken_cache_dir}} if tiktoken_cache_dir else None
+            ),
+            ray_serve_deployment_config=ray_serve_deployment_config,
+            health_check_timeout_s=health_check_timeout_s or 300,
+        )
+        serve_startup_s = time.perf_counter() - serve_start
+        logger.info(f"InferenceServer ready at {inference_server.endpoint} (startup: {serve_startup_s:.1f}s)")
+
+        provider_name = "local"
+        model_providers = [
+            dd.ModelProvider(
+                name=provider_name,
+                endpoint=inference_server.endpoint,
+                api_key="unused",  # pragma: allowlist secret
+            )
+        ]
+    elif inference_server_type == "nvidia-nim":
+        if not os.environ.get("NVIDIA_API_KEY"):
+            msg = "NVIDIA_API_KEY must be set for nvidia-nim model type"
+            raise OSError(msg)
+        provider_name = "nvidia"
+    else:
+        msg = f"Unknown inference_server_type: {inference_server_type}"
+        raise ValueError(msg)
+
+    # Build config and run pipeline
+    model_alias = model_id
+    model_configs = [
+        dd.ModelConfig(
+            alias=model_alias,
+            model=model_id,
+            provider=provider_name,
+            skip_health_check=True,
+            inference_parameters=dd.ChatCompletionInferenceParams(
+                temperature=1.0,
+                top_p=1.0,
+                max_tokens=512,
+                max_parallel_requests=128,
+            ),
+        )
+    ]
 
     executor_obj = setup_executor(executor)
 
     pipeline = Pipeline(
-        name="ndd_benchmark_pipeline",
+        name="nemotron_cc_sdg_benchmark_pipeline",
         stages=[
-            JsonlReader(file_paths=input_files, fields=["diagnosis", "patient_summary"]),
-            DataDesignerStage(config_builder=config_builder),
+            JsonlReader(file_paths=input_files),
+            WikipediaParaphrasingStage(
+                model_alias=model_alias,
+                model_configs=model_configs,
+                model_providers=model_providers,
+                input_field="text",
+                output_field="rephrased",
+            ),
             JsonlWriter(path=str(output_path)),
         ],
     )
 
-    logger.info("Starting NDD pipeline...")
+    logger.info("Starting Nemotron-CC SDG pipeline...")
     run_start_time = time.perf_counter()
-    output_tasks = pipeline.run(executor_obj)
-    run_time_taken = time.perf_counter() - run_start_time
+    try:
+        output_tasks = pipeline.run(executor_obj)
+    finally:
+        run_time_taken = time.perf_counter() - run_start_time
 
-    # -- Post-run: extract metrics from _stage_perf ----------------------
-    input_row_count = int(TaskPerfUtils.get_aggregated_stage_stat(output_tasks, "DataDesignerStage", "custom.num_input_records"))
-    output_row_count = int(TaskPerfUtils.get_aggregated_stage_stat(output_tasks, "DataDesignerStage", "custom.num_output_records"))
-    input_tokens_median_per_record = float(TaskPerfUtils.get_aggregated_stage_stat(output_tasks, "DataDesignerStage", "custom.input_tokens_median_per_record"))
-    output_tokens_median_per_record = float(TaskPerfUtils.get_aggregated_stage_stat(output_tasks, "DataDesignerStage", "custom.output_tokens_median_per_record"))
+        if inference_server is not None:
+            inference_server.stop()
+
+    # Post-run: extract metrics from _stage_perf
+    input_row_count = int(
+        TaskPerfUtils.get_aggregated_stage_stat(output_tasks, "DataDesignerStage", "custom.num_input_records")
+    )
+    output_row_count = int(
+        TaskPerfUtils.get_aggregated_stage_stat(output_tasks, "DataDesignerStage", "custom.num_output_records")
+    )
+    input_tokens_median_per_record = float(
+        TaskPerfUtils.get_aggregated_stage_stat(
+            output_tasks, "DataDesignerStage", "custom.input_tokens_median_per_record"
+        )
+    )
+    output_tokens_median_per_record = float(
+        TaskPerfUtils.get_aggregated_stage_stat(
+            output_tasks, "DataDesignerStage", "custom.output_tokens_median_per_record"
+        )
+    )
     throughput_rows_per_sec = output_row_count / run_time_taken if run_time_taken > 0 else 0
 
-    logger.success(f"NDD benchmark completed in {run_time_taken:.2f}s")
+    logger.success(f"Nemotron-CC SDG benchmark completed in {run_time_taken:.2f}s")
     logger.success(f"Input:  {input_row_count} rows")
     logger.success(f"Output: {output_row_count} rows")
     logger.success(f"Input tokens median per record: {input_tokens_median_per_record:,}")
@@ -212,43 +202,84 @@ def run_ndd_benchmark(
         "metrics": {
             "is_success": True,
             "time_taken_s": run_time_taken,
-            "model_type": model_type,
+            "inference_server_type": inference_server_type,
             "model_id": model_id,
             "input_row_count": input_row_count,
             "output_row_count": output_row_count,
             "input_tokens_median_per_record": input_tokens_median_per_record,
             "output_tokens_median_per_record": output_tokens_median_per_record,
             "throughput_rows_per_sec": throughput_rows_per_sec,
-            "num_files": num_files or "all",
+            "serve_startup_s": serve_startup_s,
+            "dataset_size_gb": dataset_size_gb,
         },
         "tasks": output_tasks,
     }
 
 
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
-
-
 def main() -> int:
-    parser = argparse.ArgumentParser(description="NeMo Data Designer (NDD) benchmark")
+    parser = argparse.ArgumentParser(description="Nemotron-CC SDG benchmark")
     parser.add_argument("--benchmark-results-path", required=True, help="Path to write benchmark results")
-    parser.add_argument("--input-path", required=True, help="Path to input JSONL seed data")
-    parser.add_argument("--output-path", required=True, help="Path to write generated output")
+    parser.add_argument("--input-path", required=True, help="Path to input JSONL data (CommonCrawl)")
+    parser.add_argument("--output-path", required=True, help="Path to write SDG output")
     parser.add_argument(
-        "--model-type",
+        "--inference-server-type",
         required=True,
-        choices=["nvidia-nim"],
+        choices=["ray-serve", "dynamo", "nvidia-nim"],
         help="Model serving backend",
     )
     parser.add_argument("--model-id", default="openai/gpt-oss-20b", help="Model identifier")
+    parser.add_argument(
+        "--model-path",
+        default=None,
+        help=(
+            "Optional absolute path to a local model snapshot dir (vLLM/Dynamo only). "
+            "When set, vLLM loads weights from this path; --model-id remains the served name."
+        ),
+    )
     parser.add_argument("--executor", default="ray_data", choices=["ray_data", "xenna"], help="Pipeline executor")
-    parser.add_argument("--num-files", type=int, default=None, help="Limit number of input files (default: all)")
+    parser.add_argument("--dataset-size-gb", type=float, required=True, help="Size of dataset to process in GB")
+    parser.add_argument(
+        "--engine-kwargs",
+        type=str,
+        default=None,
+        help="JSON string of vLLM engine kwargs (e.g. '{\"tensor_parallel_size\": 4}')",
+    )
+    parser.add_argument(
+        "--autoscaling-config",
+        type=str,
+        default=None,
+        help='JSON string of Ray Serve autoscaling config (e.g. \'{"min_replicas": 1, "max_replicas": 8}\')',
+    )
+    parser.add_argument(
+        "--tiktoken-cache-dir",
+        default=None,
+        help=(
+            "Optional absolute path to a pre-populated tiktoken/harmony vocab cache dir "
+            "(ray-serve/dynamo only). Set to avoid downloading gpt-oss's harmony encoding "
+            "from Azure blob storage at replica/worker startup; see openai/harmony#101."
+        ),
+    )
+    parser.add_argument(
+        "--health-check-timeout-s",
+        type=int,
+        default=None,
+        help=(
+            "Seconds to wait for the model server to become ready (ray-serve/dynamo only). "
+            "Defaults to DEFAULT_SERVE_HEALTH_TIMEOUT_S (300s) if unset."
+        ),
+    )
 
+    parser.add_argument(
+        "--save-tasks", action=argparse.BooleanOptionalAction, default=True, help="Save completed tasks in tasks.pkl"
+    )
     args = parser.parse_args()
+    save_tasks = vars(args).pop("save_tasks")
 
-    logger.info("=== NDD Benchmark Starting ===")
+    logger.info("=== Nemotron-CC SDG Benchmark Starting ===")
     logger.info(f"Arguments: {vars(args)}")
+
+    engine_kwargs = parse_json_object(args.engine_kwargs, argument="--engine-kwargs")
+    autoscaling_config = parse_json_object(args.autoscaling_config, argument="--autoscaling-config")
 
     success_code = 1
     result_dict: dict[str, Any] = {
@@ -257,10 +288,24 @@ def main() -> int:
         "tasks": [],
     }
     try:
-        result_dict.update(run_ndd_benchmark(**vars(args)))
+        result_dict.update(
+            run_nemotron_cc_sdg_benchmark(
+                inference_server_type=args.inference_server_type,
+                model_id=args.model_id,
+                input_path=args.input_path,
+                output_path=args.output_path,
+                executor=args.executor,
+                dataset_size_gb=args.dataset_size_gb,
+                engine_kwargs=engine_kwargs,
+                autoscaling_config=autoscaling_config,
+                model_path=args.model_path,
+                tiktoken_cache_dir=args.tiktoken_cache_dir,
+                health_check_timeout_s=args.health_check_timeout_s,
+            )
+        )
         success_code = 0 if result_dict["metrics"]["is_success"] else 1
     finally:
-        write_benchmark_results(result_dict, args.benchmark_results_path)
+        write_benchmark_results(result_dict, args.benchmark_results_path, save_tasks=save_tasks)
     return success_code
 
 

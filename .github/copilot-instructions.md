@@ -12,14 +12,14 @@ This scalable data preprocessing tool focuses on data curation pipelines for tex
 ## Development Environment
 
 ### Python Environment
-- **Python Version**: 3.12 (recommended and tested), supports 3.10-3.12
-- **Package Manager**: [uv](https://docs.astral.sh/uv/) for fast, reliable dependency management  
+- **Python Version**: 3.13 (recommended and tested), supports 3.11-3.13
+- **Package Manager**: [uv](https://docs.astral.sh/uv/) for fast, reliable dependency management
 - **Virtual Environment**: Use uv's built-in virtual environment management
 
 ### CUDA Environment (Optional)
 - **CUDA Version**: 12.x (12.0+) for GPU acceleration
 - **GPU Requirements**: NVIDIA GPU with Volta™ architecture or higher (compute capability 7.0+)
-- **GPU Libraries**: RAPIDS (cuDF, cuML), PyTorch with CUDA 12 support, CuPy
+- **GPU Libraries**: RAPIDS (cuDF, cuML), PyTorch with CUDA 13 support, CuPy
 - **Note**: GPU features are optional and CPU fallbacks are provided
 
 ## Key Technologies and Frameworks
@@ -55,8 +55,8 @@ git clone <repository-url>
 cd Curator
 uv sync
 
-# For GPU development (requires CUDA 12.x)
-uv sync --extra deduplication_cuda12x
+# For GPU development (requires CUDA 13.x)
+uv sync --extra deduplication_cuda13
 ```
 
 ### Optional Feature Groups
@@ -156,8 +156,8 @@ uv run pytest
 # Run specific test modules
 uv run pytest tests/utils/test_nvcodec_utils.py
 
-# Build documentation (if working on docs)
-make docs-html
+# Local docs dev server (Fern; see fern/README.md)
+make docs
 
 # Check for dependency updates
 uv lock --upgrade
@@ -361,7 +361,6 @@ class Resources:
     cpus: float = 1.0 # Number of CPU cores
     gpu_memory_gb: float = 0.0 # Number of GPU memory in GB (Only for single GPU)
     gpus: float = 0.0 # Number of GPUs (Only for multi-GPU)
-    entire_gpu: bool = False # Whether to use the entire GPU
 ```
 
 ### Pipelines
@@ -477,7 +476,7 @@ nemo_curator/
 - Monitor GPU memory usage during development
 
 ### CUDA Compatibility
-- Ensure CUDA 12.x compatibility for all GPU code
+- Ensure CUDA 13.x compatibility for all GPU code
 - Test both single-GPU and multi-GPU scenarios
 - Handle graceful degradation when GPU resources are unavailable
 

@@ -1,4 +1,4 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -63,7 +63,7 @@ def malformed_filter(task: DocumentBatch) -> DocumentBatch:
         "output"
     ].str.contains(r"\\boxed", na=False)
     task.data = task.data[~task.data["is_malformed"]]
-    task.data = task.data.drop(columns=["is_malformed"], axis=1)
+    task.data = task.data.drop(columns=["is_malformed"])
     return task
 
 

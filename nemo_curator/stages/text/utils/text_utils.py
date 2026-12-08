@@ -21,6 +21,8 @@ from collections.abc import Callable
 from io import StringIO
 from itertools import groupby
 
+from loguru import logger
+
 
 def get_word_splitter(language: str) -> Callable[[str], list[str]]:
     """
@@ -42,7 +44,8 @@ def get_word_splitter(language: str) -> Callable[[str], list[str]]:
         import jieba
 
         def jieba_splitter(text: str) -> list[str]:
-            return list(jieba.cut(text))
+            # Jieba returns the whitespace between words as tokens, so drop them like str.split() does
+            return [word for word in jieba.cut(text) if word.strip()]
 
         return jieba_splitter
 
@@ -90,12 +93,8 @@ def is_paragraph_indices_in_top_or_bottom_only(
     boilerplate_paragraph_indices: list[int],
     num_paragraphs: int,
 ) -> bool:
-    def _is_contiguous(indices: list[int]) -> bool:
-        # Indices are sorted in ascending order.
-        num_indices = len(indices) - 1
-        return all(indices[i] + 1 == indices[i + 1] for i in range(num_indices))
-
-    # See if the indices are contiguous and exclusively at the top/bottom.
+    # See if the indices form a contiguous run at the top, a contiguous run
+    # at the bottom, or both, with nothing in between.
     # Indices are sorted in ascending order.
     # If num_paragraphs = 11:
     # Valid indices example : [0, 1, 9, 10]
@@ -104,9 +103,11 @@ def is_paragraph_indices_in_top_or_bottom_only(
     # Invalid indices example : [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     if len(boilerplate_paragraph_indices) == num_paragraphs:
         return False
-    return _is_contiguous(boilerplate_paragraph_indices) and (
-        boilerplate_paragraph_indices[0] == 0 or boilerplate_paragraph_indices[-1] == num_paragraphs - 1
-    )
+    num_top = 0
+    while num_top < len(boilerplate_paragraph_indices) and boilerplate_paragraph_indices[num_top] == num_top:
+        num_top += 1
+    bottom_indices = boilerplate_paragraph_indices[num_top:]
+    return bottom_indices == list(range(num_paragraphs - len(bottom_indices), num_paragraphs))
 
 
 # Node types for processing abstract syntax tree
@@ -216,3 +217,40 @@ def get_words(text: str) -> tuple[list[str], list[int]]:
         if words[0] == "":
             words = words[1:]
     return words, word_start_char_positions
+
+
+def get_language_name(lang_code: str) -> str:
+    """Return a readable language name for an ISO code."""
+    if not lang_code:
+        return ""
+    try:
+        import iso639
+    except ImportError:
+        logger.warning(
+            "iso639 not installed; cannot resolve language name for code={}",
+            lang_code,
+        )
+        return lang_code
+
+    lang_ctor = getattr(iso639, "Lang", None)
+    if callable(lang_ctor):
+        try:
+            return lang_ctor(lang_code).name
+        except (KeyError, AttributeError, TypeError, ValueError):
+            pass
+
+    to_name = getattr(iso639, "to_name", None)
+    if callable(to_name):
+        try:
+            name = to_name(lang_code)
+        except (KeyError, AttributeError, TypeError, ValueError):  # pragma: no cover - third-party API variants
+            name = None
+        else:
+            if isinstance(name, str) and name:
+                return name
+
+    logger.warning(
+        "Unknown language code {!r}; falling back to raw code in prompts.",
+        lang_code,
+    )
+    return lang_code

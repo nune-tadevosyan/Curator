@@ -12,11 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# ruff: noqa: S603
 
+import gzip
 import os
 import shutil
-import subprocess
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -24,12 +24,42 @@ from typing import Any
 
 import ray
 from loguru import logger
-from runner.utils import run_shm_size_check
+from runner.utils import get_shm_usage
 
 from nemo_curator.core.client import RayClient
+from nemo_curator.core.utils import check_ray_responsive
 
 ray_client_start_timeout_s = 30
 ray_client_start_poll_interval_s = 0.5
+
+
+_RAY_CLEANUP_WAIT_S = 10
+
+
+def _wait_for_ray_cleanup() -> None:
+    """Wait for Ray child processes to exit and /dev/shm segments to release after stopping a cluster."""
+    logger.info(f"Waiting {_RAY_CLEANUP_WAIT_S}s for Ray to clean up child processes and release /dev/shm...")
+    time.sleep(_RAY_CLEANUP_WAIT_S)
+
+    shm = get_shm_usage()
+    if shm["summary"]:
+        logger.info(f"SHM usage after cleanup wait: {shm['summary']}")
+
+
+def _start_ray_client_with_environment(client: RayClient, environment: dict[str, str]) -> None:
+    """Apply entry overrides during startup, preserving other changes such as RAY_ADDRESS."""
+    # RayClient uses this key to skip startup and publishes the fresh cluster's address through it.
+    environment = {name: value for name, value in environment.items() if name != "RAY_ADDRESS"}
+    previous = {name: os.environ.get(name) for name in environment}
+    os.environ.update(environment)
+    try:
+        client.start()
+    finally:
+        for name, value in previous.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
 
 def setup_ray_cluster_and_env(  # noqa: PLR0913
@@ -39,8 +69,17 @@ def setup_ray_cluster_and_env(  # noqa: PLR0913
     ray_log_path: Path,
     object_store_size: int | None = None,
     include_dashboard: bool = True,
+    ray_data_log_level: str | None = None,
+    environment: dict[str, str] | None = None,
 ) -> tuple[RayClient, Path]:
-    """Setup a Ray cluster and set the RAY_ADDRESS environment variable and return the Ray client and temp dir."""
+    """Start Ray with the entry's environment inherited by cluster processes.
+
+    Restore the runner's overridden environment after startup, leaving RAY_ADDRESS
+    available for the benchmark subprocess. Return the client and temp directory.
+    """
+    startup_environment = dict(environment or {})
+    if ray_data_log_level is not None:
+        startup_environment["RAY_DATA_LOG_LEVEL"] = ray_data_log_level
     # Create a short temp dir to avoid Unix socket path length limits
     short_temp_path = Path(f"/tmp/ray_{uuid.uuid4().hex[:8]}")  # noqa: S108
     short_temp_path.mkdir(parents=True, exist_ok=True)
@@ -53,9 +92,14 @@ def setup_ray_cluster_and_env(  # noqa: PLR0913
     if ray_address_env:
         logger.warning(f"RAY_ADDRESS already set in environment: {ray_address_env}")
 
+    shm = get_shm_usage()
+    if shm["summary"]:
+        logger.info(f"SHM usage before Ray cluster setup: {shm['summary']}")
+
     responsive = False
     retries = 0
     max_retries = 5
+    client = None
     while not responsive and retries < max_retries:
         logger.info(f"Starting Ray cluster (attempt {retries + 1} of {max_retries})...")
 
@@ -74,13 +118,23 @@ def setup_ray_cluster_and_env(  # noqa: PLR0913
             ray_stdouterr_capture_file=ray_stdouterr_capture_file,
             object_store_memory=object_store_size,
         )
-        client.start()
 
-        _ensure_ray_client_process_started(client, ray_client_start_timeout_s, ray_client_start_poll_interval_s)
-        responsive = check_ray_responsive()
+        try:
+            _start_ray_client_with_environment(client, startup_environment)
+            _ensure_ray_client_process_started(client, ray_client_start_timeout_s, ray_client_start_poll_interval_s)
+            responsive = True
+        except Exception:
+            logger.exception(f"Ray cluster start failed on attempt {retries + 1}")
+            responsive = False
+
         if not responsive:
-            logger.info("Ray cluster did not become responsive in time, stopping client and retrying...")
-            client.stop()
+            logger.info("Ray cluster did not become responsive, cleaning up before retry...")
+            try:
+                client.stop()
+            except Exception:
+                logger.exception("Failed to stop client during retry cleanup")
+            os.environ.pop("RAY_ADDRESS", None)
+            _wait_for_ray_cleanup()
             retries += 1
 
     if not responsive:
@@ -103,66 +157,33 @@ def teardown_ray_cluster_and_env(
             # Stop the Ray client
             # This also removes the RAY_ADDRESS environment variable if the client also started the Ray cluster
             ray_client.stop()
-        except Exception:  # noqa: BLE001
+        except Exception:
             logger.exception("Failed to stop Ray client")
+
+        # Wait for Ray child processes to exit and /dev/shm to release
+        _wait_for_ray_cleanup()
+
         # Copy debugging artifacts and clean up temp directory
         try:
             _copy_ray_debug_artifacts(ray_temp_path, ray_cluster_path)
             shutil.rmtree(ray_temp_path, ignore_errors=True)
-        except Exception:  # noqa: BLE001
+        except Exception:
             logger.exception("Failed to copy/remove Ray temp dir")
 
 
-def check_ray_responsive(timeout_s: int = 20) -> bool:
-    # Assume the env var RAY_ADDRESS is set to the correct value by code starting the Ray cluster
-    logger.debug(f"Verifying Ray cluster is responsive, using RAY_ADDRESS={os.environ.get('RAY_ADDRESS')}")
-
-    responsive = False
-    timer = 0
-    t0 = time.time()
-    while not responsive and (timer < timeout_s):
-        try:
-            logger.debug("running 'ray status' command")
-            result = subprocess.run(
-                ["ray", "status"],  # noqa: S607
-                check=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                timeout=timeout_s,
-            )
-            if "No cluster status" in result.stdout or "Error" in result.stdout:
-                logger.debug("Ray cluster is not responsive ('No cluster status' returned or Error in output)")
-            else:
-                logger.debug("Ray cluster IS responsive")
-                responsive = True
-
-        except subprocess.CalledProcessError:
-            logger.debug("Ray cluster is not responsive ('ray status' command failed)")
-
-        except subprocess.TimeoutExpired:
-            logger.debug("Ray cluster is not responsive ('ray status' command timed out)")
-
-        finally:
-            # Also show the output of `df -h /dev/shm`, since this is often a symptom of problems
-            run_shm_size_check(human_readable=True)
-
-        timer = time.time() - t0
-        time.sleep(0.5)
-
-    if not responsive and timer >= timeout_s:
-        logger.debug("Ray cluster did not become responsive in time...")
-
-    return responsive
-
-
 def get_ray_cluster_data() -> dict[str, Any]:
-    """Get resource data from the Ray cluster."""
-    ray.init(ignore_reinit_error=True)
-    time.sleep(0.2)  # ray.available_resources() returns might have a lag
-    ray_data = ray.cluster_resources()
-    ray.shutdown()
-    return ray_data
+    """Get resource data from the Ray cluster.
+
+    If the cluster is not responsive (e.g. crashed due to OOM), returns an empty dict
+    instead of connecting — ray.init() on a dead cluster fatally terminates the process
+    via Ray's C++ core worker.
+    """
+    if not check_ray_responsive():
+        logger.warning("Ray cluster is not responsive, skipping cluster data collection")
+        return {}
+    with ray.init(ignore_reinit_error=True):
+        time.sleep(0.2)  # ray.available_resources() returns might have a lag
+        return ray.cluster_resources()
 
 
 def _ensure_ray_client_process_started(client: RayClient, timeout_s: int, poll_interval_s: float) -> None:
@@ -183,17 +204,23 @@ def _copy_item_safely(src_path: Path, dst_path: Path) -> None:
             shutil.copytree(src_path, dst_path, dirs_exist_ok=True)
         else:
             shutil.copy2(src_path, dst_path)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         logger.warning(f"Failed to copy {src_path.name}: {e}")
 
 
 def _copy_session_contents(session_src: Path, session_dst: Path) -> None:
-    """Copy session directory contents, excluding sockets."""
+    """Copy session directory contents, excluding sockets and runtime_env packages.
+
+    ``runtime_resources/`` holds Ray's runtime_env-resolved venvs (uv/pip/conda)
+    which can be many GB per actor — copying them into every benchmark artifact
+    archive bloats the result without aiding debugging.
+    """
     session_dst.mkdir(parents=True, exist_ok=True)
 
+    skip_names = {"sockets", "runtime_resources"}
     for item in session_src.iterdir():
-        if item.name == "sockets":  # Skip sockets directory
-            logger.debug("Skipping sockets directory")
+        if item.name in skip_names:
+            logger.debug(f"Skipping {item.name} directory")
             continue
 
         dst_item = session_dst / item.name
@@ -220,3 +247,25 @@ def _copy_ray_debug_artifacts(short_temp_path: Path, ray_destination_path: Path)
     if session_src.exists():
         session_dst = ray_destination_path / "session_latest"
         _copy_session_contents(session_src, session_dst)
+
+    _compress_large_logs(ray_destination_path)
+
+
+def _compress_large_logs(directory: Path) -> None:
+    """Gzip archived logs larger than 10 MiB, preserving their full diagnostic content."""
+    for log_path in directory.rglob("*.log"):
+        if log_path.is_symlink():
+            continue
+        try:
+            if log_path.stat().st_size <= 10 * 1024 * 1024:
+                continue
+            compressed_path = log_path.with_suffix(".log.gz")
+            # Publish only complete archives, on the same filesystem for atomic replacement.
+            with tempfile.TemporaryDirectory(prefix=".compress-", dir=log_path.parent) as temporary_dir:
+                temporary_path = Path(temporary_dir) / compressed_path.name
+                with log_path.open("rb") as source, gzip.open(temporary_path, "wb", compresslevel=1) as destination:
+                    shutil.copyfileobj(source, destination)
+                temporary_path.replace(compressed_path)
+            log_path.unlink()
+        except OSError:
+            logger.exception(f"Failed to compress archived log {log_path}")

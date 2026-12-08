@@ -18,7 +18,7 @@ from typing import Any, Literal
 
 from loguru import logger
 
-from nemo_curator.backends.experimental.ray_actor_pool import RayActorPoolExecutor
+from nemo_curator.backends.ray_actor_pool import RayActorPoolExecutor
 from nemo_curator.backends.utils import merge_executor_configs, warn_on_env_var_override
 from nemo_curator.pipeline import Pipeline
 from nemo_curator.pipeline.workflow import WorkflowBase, WorkflowRunResult
@@ -30,6 +30,7 @@ from nemo_curator.stages.deduplication.id_generator import (
 )
 from nemo_curator.stages.file_partitioning import FilePartitioningStage
 from nemo_curator.tasks import FileGroupTask
+from nemo_curator.utils.file_utils import get_default_file_extensions
 
 ID_GENERATOR_OUTPUT_FILENAME = "exact_id_generator.json"
 
@@ -53,6 +54,7 @@ class ExactDeduplicationWorkflow(WorkflowBase):
         input_path: str | list[str] | None = None,
         input_filetype: Literal["jsonl", "parquet"] = "parquet",
         input_blocksize: str | int = "2GiB",
+        identification_batchsize: int = 1,
         input_file_extensions: list[str] | None = None,
         read_kwargs: dict[str, Any] | None = None,
         write_kwargs: dict[str, Any] | None = None,
@@ -60,8 +62,13 @@ class ExactDeduplicationWorkflow(WorkflowBase):
         assign_id: bool = True,
         id_field: str | None = None,
         text_field: str = "text",
+        normalize_text: bool = False,
         perform_removal: bool = False,
+        total_nparts: int | None = None,
+        rmm_pool_size: int | Literal["auto"] | None = "auto",
+        spill_memory_limit: int | Literal["auto"] | None = "auto",
         env_vars: dict[str, Any] | None = None,
+        use_async_memory: bool = True,
     ):
         """
         Configuration for exact duplicates detection.
@@ -79,6 +86,9 @@ class ExactDeduplicationWorkflow(WorkflowBase):
             If an integer is provided, it will be interpreted as bytes.
             If a string is provided, it will be interpreted as a size with a unit.
             If not provided, the default blocksize of 1GiB will be used.
+        identification_batchsize: int = 1
+            Number of batches to process in a single call for identification.
+            For example: A input_blocksize of 256MiB and identification_batchsize of 4 will result in ~1GB of data processed in a single call.
         input_file_extensions: list[str] | None
             File extensions of the input dataset.
             If not provided, the default extensions for the input_filetype will be used.
@@ -95,8 +105,23 @@ class ExactDeduplicationWorkflow(WorkflowBase):
             Existing id field name if not automatically assigning a new id.
         text_field: str
             Field containing the text to deduplicate.
+        normalize_text: bool
+            Whether to normalize text before hashing. Normalization lowercases text,
+            collapses whitespace runs, and trims leading and trailing whitespace.
         perform_removal: bool
             Whether to remove the duplicates from the original dataset.
+        total_nparts: int | None = None
+            Total number of output partitions. If None, will be set automatically by the executor.
+        rmm_pool_size: int | Literal["auto"] | None = "auto"
+            Size of the RMM GPU memory pool in bytes.
+            If "auto", the memory pool is set to 90% of the free GPU memory.
+            If None, the memory pool is set to 50% of the free GPU memory that can expand if needed.
+        use_async_memory: bool = True
+            Whether to use a CUDA asynchronous memory resource for the shuffle.
+        spill_memory_limit: int | Literal["auto"] | None = "auto"
+            Device memory limit in bytes for spilling to host.
+            If "auto", the limit is set to 80% of the RMM pool size.
+            If None spilling is disabled.
         env_vars: dict[str, Any] | None = None
             Environment variables to pass to the pipeline.
         """
@@ -104,14 +129,20 @@ class ExactDeduplicationWorkflow(WorkflowBase):
         self.output_path = output_path
         self.input_filetype = input_filetype
         self.input_blocksize = input_blocksize
+        self.identification_batchsize = identification_batchsize
         self.input_file_extensions = input_file_extensions
         self.read_kwargs = read_kwargs
         self.write_kwargs = write_kwargs
 
         self.text_field = text_field
+        self.normalize_text = normalize_text
         self.assign_id = assign_id
         self.id_field = id_field
         self.perform_removal = perform_removal
+        self.total_nparts = total_nparts
+        self.rmm_pool_size = rmm_pool_size
+        self.use_async_memory = use_async_memory
+        self.spill_memory_limit = spill_memory_limit
 
         self.env_vars = env_vars
 
@@ -130,7 +161,7 @@ class ExactDeduplicationWorkflow(WorkflowBase):
             stages=[
                 FilePartitioningStage(
                     file_paths=self.input_path,
-                    file_extensions=self.input_file_extensions,
+                    file_extensions=(self.input_file_extensions or get_default_file_extensions(self.input_filetype)),
                     blocksize=self.input_blocksize,
                     storage_options=self.read_kwargs.get("storage_options") if self.read_kwargs is not None else None,
                 ),
@@ -149,9 +180,15 @@ class ExactDeduplicationWorkflow(WorkflowBase):
                     write_kwargs=self.write_kwargs,
                     assign_id=self.assign_id,
                     id_field=self.id_field,
+                    normalize_text=self.normalize_text,
                     # Matches previous implementation to write out to 1/3 the number of input tasks
-                    total_nparts=max(1, num_input_tasks // 3),
-                ),
+                    total_nparts=max(1, num_input_tasks // 3)
+                    if self.total_nparts is None
+                    else max(1, self.total_nparts),
+                    rmm_pool_size=self.rmm_pool_size,
+                    use_async_memory=self.use_async_memory,
+                    spill_memory_limit=self.spill_memory_limit,
+                ).with_(batch_size=int(self.identification_batchsize)),
             ],
         )
 
@@ -219,7 +256,6 @@ class ExactDeduplicationWorkflow(WorkflowBase):
                 workflow_result.add_metadata("input_filegroups_time", input_filegroups_time)
                 workflow_result.add_pipeline_tasks("input_filegroups", initial_tasks)
                 logger.info(f"Created input tasks from {self.input_path} in {input_filegroups_time:.2f} seconds")
-
             initial_tasks = initial_tasks or []
             identification_pipeline = self._create_identification_pipeline(num_input_tasks=len(initial_tasks))
             identification_start_time = time.time()

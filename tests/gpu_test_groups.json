@@ -1,0 +1,52 @@
+{
+  "dedup": {
+    "extras": ["deduplication_cuda13", "text_cpu"],
+    "paths": ["tests/stages/deduplication", "tests/core/test_cudf_placeholder.py"]
+  },
+  "text": {
+    "extras": ["text_cuda13", "lance"],
+    "paths": ["tests/stages/text", "tests/pipelines/test_per_stage_runtime_env.py"]
+  },
+  "image": {
+    "extras": ["image_cuda13"],
+    "paths": ["tests/stages/image"]
+  },
+  "math": {
+    "extras": ["math_cuda13"],
+    "paths": ["tests/stages/math_stages"]
+  },
+  "audio": {
+    "extras": ["audio_cuda13"],
+    "paths": [
+      "tests/stages/audio",
+      "tests/models/asr/test_nemo_asr.py",
+      "tests/models/asr/test_faster_whisper_gpu.py",
+      "tests/models/audio/sed/test_cnn14.py"
+    ]
+  },
+  "audio_qwen_asr": {
+    "extras": ["audio_cuda13", "vllm"],
+    "paths": ["tests/models/asr/test_qwen_asr.py"]
+  },
+  "audio_qwen_vllm": {
+    "extras": ["audio_cuda13", "vllm"],
+    "paths": ["tests/models/asr/test_qwen_omni_gpu.py"]
+  },
+  "sdg": {
+    "extras": ["sdg_cuda13"],
+    "paths": ["tests/stages/synthetic"]
+  },
+  "serve": {
+    "extras": ["inference_server"],
+    "paths": [
+      "tests/core/serve/ray_serve/test_integration.py",
+      "tests/core/serve/dynamo/test_integration.py",
+      "tests/core/serve/test_placement.py",
+      "tests/core/serve/test_subprocess_mgr.py"
+    ]
+  },
+  "video": {
+    "extras": ["video_cuda13", "cv2"],
+    "paths": ["tests/stages/video"]
+  }
+}

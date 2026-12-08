@@ -75,16 +75,24 @@ def run_video_pipeline_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
         # Calculate metrics from output tasks
         # Count unique videos by their input_video path
-        unique_videos = {task.data.input_video for task in output_tasks if task.data and hasattr(task.data, "input_video") and task.data.input_video}
+        unique_videos = {
+            task.data.input_video
+            for task in output_tasks
+            if task.data and hasattr(task.data, "input_video") and task.data.input_video
+        }
         num_videos_processed = len(unique_videos)
-        num_clips_generated = sum(len(task.data.clips) for task in output_tasks if task.data and hasattr(task.data, "clips") and task.data.clips)
+        num_clips_generated = sum(
+            len(task.data.clips)
+            for task in output_tasks
+            if task.data and hasattr(task.data, "clips") and task.data.clips
+        )
 
         logger.success(f"Benchmark completed in {run_time_taken:.2f}s")
         logger.success(f"Processed {num_videos_processed} videos")
         logger.success(f"Generated {num_clips_generated} clips")
         success = True
 
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         error_traceback = traceback.format_exc()
         logger.error(f"Benchmark failed: {e}")
         logger.debug(f"Full traceback:\n{error_traceback}")
@@ -142,27 +150,26 @@ def main() -> int:
         help="Executor to use for pipeline execution",
     )
 
+    parser.add_argument(
+        "--save-tasks", action=argparse.BooleanOptionalAction, default=True, help="Save completed tasks in tasks.pkl"
+    )
     args = parser.parse_args()
+    save_tasks = vars(args).pop("save_tasks")
 
     logger.info("=== Video Pipeline Benchmark Starting ===")
     logger.info(f"Arguments: {vars(args)}")
 
+    results = {
+        "params": vars(args),
+        "metrics": {
+            "is_success": False,
+        },
+        "tasks": [],
+    }
     try:
         results = run_video_pipeline_benchmark(args)
-
-    except Exception as e:  # noqa: BLE001
-        error_traceback = traceback.format_exc()
-        print(f"Benchmark failed: {e}")
-        logger.debug(f"Full traceback:\n{error_traceback}")
-        results = {
-            "params": vars(args),
-            "metrics": {
-                "is_success": False,
-            },
-            "tasks": [],
-        }
     finally:
-        write_benchmark_results(results, args.benchmark_results_path)
+        write_benchmark_results(results, args.benchmark_results_path, save_tasks=save_tasks)
 
     # Return proper exit code based on success
     return 0 if results["metrics"]["is_success"] else 1

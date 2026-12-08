@@ -1,4 +1,4 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -14,8 +14,12 @@
 
 from __future__ import annotations
 
+import io
+import os
+import tarfile
 from typing import TYPE_CHECKING
 
+import fsspec
 import pytest
 
 from nemo_curator.stages.file_partitioning import FilePartitioningStage
@@ -23,10 +27,33 @@ from nemo_curator.utils.file_utils import (
     get_all_file_paths_and_size_under,
     get_all_file_paths_under,
     infer_dataset_name_from_path,
+    parse_bytes_string_to_int,
+    read_json_file,
+    tar_safe_extract,
+    write_json_file,
 )
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+
+class TestJsonFiles:
+    def test_local_file(self, tmp_path: Path):
+        path = tmp_path / "nested" / "record.json"
+        fs = fsspec.filesystem("file")
+
+        write_json_file(str(path), {"b": 2, "a": 1}, fs)
+
+        assert path.read_text() == '{"a": 1, "b": 2}\n'
+        assert read_json_file(str(path), fs) == {"a": 1, "b": 2}
+
+    def test_fsspec_file(self, tmp_path: Path):
+        path = f"/{tmp_path.name}/nested/record.json"
+        fs = fsspec.filesystem("memory")
+
+        write_json_file(path, {"value": 1}, fs)
+
+        assert read_json_file(path, fs) == {"value": 1}
 
 
 class TestInferDatasetNameFromPath:
@@ -44,6 +71,11 @@ class TestInferDatasetNameFromPath:
         assert infer_dataset_name_from_path("s3://bucket/datasets/my_dataset/data.parquet") == "data.parquet"
         assert infer_dataset_name_from_path("s3://my-bucket") == "my-bucket"
         assert infer_dataset_name_from_path("abfs://container@account.dfs.core.windows.net/dataset") == "dataset"
+
+    def test_directory_paths(self):
+        """Test local and cloud directory dataset name inference."""
+        assert infer_dataset_name_from_path("/home/user/MyDataSet/", path_kind="directory") == "mydataset"
+        assert infer_dataset_name_from_path("s3://bucket/MyDataSet/", path_kind="directory") == "mydataset"
 
     def test_case_conversion(self):
         """Test that results are converted to lowercase."""
@@ -190,6 +222,35 @@ class TestGetAllFilePathsAndSizeUnder:
         ]
         assert result == expected
 
+    def test_files_with_paths_sorted(self, tmp_path: Path):
+        """Test that files are returned with sizes and sorted by path."""
+        root = tmp_path / "sized_files"
+
+        # Create files with different sizes
+        files_with_sizes = [
+            (root / "large.jsonl", 100),
+            (root / "small.jsonl", 10),
+            (root / "medium.jsonl", 50),
+        ]
+
+        for file_path, size in files_with_sizes:
+            _write_test_file(file_path, size_bytes=size)
+
+        result = get_all_file_paths_and_size_under(
+            str(root),
+            recurse_subdirectories=False,
+            keep_extensions=[".jsonl"],
+            sort_by_size=False,
+        )
+
+        # Should be sorted by path (alphabetical)
+        expected = [
+            (str(root / "large.jsonl"), 100),
+            (str(root / "medium.jsonl"), 50),
+            (str(root / "small.jsonl"), 10),
+        ]
+        assert result == expected
+
     def test_with_recursion_and_filtering(self, tmp_path: Path):
         """Test recursive traversal with extension filtering and size info."""
         root = tmp_path / "nested_sized"
@@ -225,61 +286,31 @@ class TestGetAllFilePathsAndSizeUnder:
         result = get_all_file_paths_and_size_under(str(test_file))
         assert result == [(str(test_file), 42)]
 
+    def test_missing_path_lists_nothing(self, tmp_path: Path):
+        """A path that does not exist, or lies below a file, is skipped."""
+        test_file = tmp_path / "single.jsonl"
+        _write_test_file(test_file)
+
+        assert get_all_file_paths_and_size_under(str(tmp_path / "missing.jsonl")) == []
+        assert get_all_file_paths_and_size_under(str(test_file / "below_a_file.jsonl")) == []
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root can read every path")
+    def test_unreadable_path_raises(self, tmp_path: Path):
+        """A path that cannot be looked up fails the listing instead of being dropped from it."""
+        locked = tmp_path / "locked"
+        _write_test_file(locked / "data.jsonl")
+        locked.chmod(0o000)
+        try:
+            with pytest.raises(PermissionError):
+                get_all_file_paths_and_size_under(str(locked / "data.jsonl"))
+        finally:
+            locked.chmod(0o755)
+
 
 class TestFilePartitioningStageGetters:
     """Test cases for FilePartitioningStage private methods."""
 
-    def test_get_file_list_directory_input(self, tmp_path: Path):
-        """Test _get_file_list with directory input."""
-        root = tmp_path / "stage_test"
-
-        # Create files with default extensions
-        files_to_create = [
-            (root / "file1.jsonl", "{}"),
-            (root / "file2.json", "{}"),
-            (root / "file3.parquet", "{}"),
-            (root / "file4.txt", "text"),  # Should be filtered out
-            (root / "nested" / "file5.jsonl", "{}"),
-        ]
-
-        for file_path, content in files_to_create:
-            _write_test_file(file_path, content)
-
-        stage = FilePartitioningStage(file_paths=str(root))
-        result = stage._get_file_list()
-
-        # Should include jsonl, json, parquet files (default extensions)
-        expected_files = [
-            str(root / "file1.jsonl"),
-            str(root / "file2.json"),
-            str(root / "file3.parquet"),
-            str(root / "nested" / "file5.jsonl"),
-        ]
-        assert sorted(result) == sorted(expected_files)
-
-    def test_get_file_list_custom_extensions(self, tmp_path: Path):
-        """Test _get_file_list with custom file extensions."""
-        root = tmp_path / "custom_ext"
-
-        files_to_create = [
-            (root / "file1.txt", "text"),
-            (root / "file2.jsonl", "NA"),  # Should be filtered out
-            (root / "file3.log", "log"),
-        ]
-
-        for file_path, content in files_to_create:
-            _write_test_file(file_path, content)
-
-        stage = FilePartitioningStage(file_paths=str(root), file_extensions=[".txt", ".log"])
-        result = stage._get_file_list()
-
-        expected_files = [
-            str(root / "file1.txt"),
-            str(root / "file3.log"),
-        ]
-        assert sorted(result) == sorted(expected_files)
-
-    def test_get_file_list_with_sizes_directory_sorted(self, tmp_path: Path):
+    def test_get_file_list_with_sizes_directory_sort_by_size(self, tmp_path: Path):
         """Test _get_file_list_with_sizes with directory input."""
         root = tmp_path / "sized_stage_test"
 
@@ -294,6 +325,7 @@ class TestFilePartitioningStageGetters:
             _write_test_file(file_path, size_bytes=size)
 
         stage = FilePartitioningStage(file_paths=str(root))
+        # Default is to sort by size
         result = stage._get_file_list_with_sizes()
 
         # Should be sorted by size (ascending)
@@ -305,27 +337,29 @@ class TestFilePartitioningStageGetters:
         ]
         assert result == expected
 
-    def test_get_file_list_with_sizes_list_input(self, tmp_path: Path):
-        """Test _get_file_list_with_sizes with list input preserves order."""
+    def test_get_file_list_with_sizes_directory_sort_by_path(self, tmp_path: Path):
+        """Test _get_file_list_with_sizes with directory input and sort_by_size=False."""
+        root = tmp_path / "sized_stage_test"
+
         files_with_sizes = [
-            (tmp_path / "file1.jsonl", 30),
-            (tmp_path / "file2.jsonl", 10),
-            (tmp_path / "file3.jsonl", 20),
+            (root / "large.jsonl", 80),
+            (root / "small.json", 20),
+            (root / "medium.parquet", 50),
+            (root / "nested" / "tiny.jsonl", 5),
         ]
 
         for file_path, size in files_with_sizes:
             _write_test_file(file_path, size_bytes=size)
 
-        # Test with specific order
-        file_paths = [str(files_with_sizes[1][0]), str(files_with_sizes[2][0]), str(files_with_sizes[0][0])]
-        stage = FilePartitioningStage(file_paths=file_paths)
-        result = stage._get_file_list_with_sizes()
+        stage = FilePartitioningStage(file_paths=str(root))
+        result = stage._get_file_list_with_sizes(sort_by_size=False)
 
-        # Should preserve input order for list input
+        # Should be sorted by path (alphabetical)
         expected = [
-            (str(files_with_sizes[1][0]), 10),
-            (str(files_with_sizes[2][0]), 20),
-            (str(files_with_sizes[0][0]), 30),
+            (str(root / "large.jsonl"), 80),
+            (str(root / "medium.parquet"), 50),
+            (str(root / "nested" / "tiny.jsonl"), 5),
+            (str(root / "small.json"), 20),
         ]
         assert result == expected
 
@@ -334,7 +368,113 @@ class TestFilePartitioningStageGetters:
         stage = FilePartitioningStage(file_paths=123)  # Invalid type
 
         with pytest.raises(TypeError, match="Invalid file paths"):
-            stage._get_file_list()
-
-        with pytest.raises(TypeError, match="Invalid file paths"):
             stage._get_file_list_with_sizes()
+
+    def test_parse_bytes_string_to_int(self):
+        """Test parse_bytes_string_to_int method."""
+        assert parse_bytes_string_to_int("100B") == 100
+        assert parse_bytes_string_to_int("1KB") == 1000
+        assert parse_bytes_string_to_int("1KiB") == 1024
+        assert parse_bytes_string_to_int("1MB") == 1000 * 1000
+        assert parse_bytes_string_to_int("1MiB") == 1024 * 1024
+        assert parse_bytes_string_to_int("1GB") == 1000 * 1000 * 1000
+        assert parse_bytes_string_to_int("1GiB") == 1024 * 1024 * 1024
+        assert parse_bytes_string_to_int("2TB") == 2 * 1000 * 1000 * 1000 * 1000
+        assert parse_bytes_string_to_int("2TiB") == 2 * 1024 * 1024 * 1024 * 1024
+        assert parse_bytes_string_to_int("100") == 100  # No unit defaults to bytes
+
+
+class TestTarSafeExtract:
+    @staticmethod
+    def extract(tmp_path: Path, members: list[tarfile.TarInfo], errorlevel: int = 1) -> None:
+        archive = tmp_path / "input.tar"
+        with tarfile.open(archive, "w") as tar:
+            for member in members:
+                tar.addfile(member, io.BytesIO(b"x") if member.isfile() else None)
+        with tarfile.open(archive, errorlevel=errorlevel) as tar:
+            tar_safe_extract(tar, str(tmp_path / "root"))
+
+    @staticmethod
+    def member(name: str, kind: bytes = tarfile.REGTYPE, target: str = "") -> tarfile.TarInfo:
+        member = tarfile.TarInfo(name)
+        member.type = kind
+        member.linkname = target
+        member.size = 1 if member.isfile() else 0
+        return member
+
+    @pytest.mark.parametrize("errorlevel", [0, 1, 2])
+    def test_chained_symlinks(self, tmp_path: Path, errorlevel: int) -> None:
+        members = [self.member("a", tarfile.SYMTYPE, "."), self.member("a/b", tarfile.SYMTYPE, ".")]
+        members.append(self.member("a/b/../outside"))
+        # Patched tarfile versions may normalize the path instead of rejecting it.
+        try:
+            self.extract(tmp_path, members, errorlevel)
+        except ValueError as exc:
+            assert "outside" in str(exc)  # noqa: PT017
+        else:
+            assert (tmp_path / "root/outside").read_bytes() == b"x"
+        assert not (tmp_path / "outside").exists()
+
+    @pytest.mark.parametrize("directory_link", [True, False])
+    def test_preexisting_symlink(self, tmp_path: Path, directory_link: bool) -> None:
+        root = tmp_path / "root"
+        root.mkdir()
+        outside = tmp_path / "outside"
+        if directory_link:
+            outside.mkdir()
+            (root / "link").symlink_to(outside, target_is_directory=True)
+            name = "link/file"
+        else:
+            outside.write_text("unchanged")
+            (root / "link").symlink_to(outside)
+            name = "link"
+        with pytest.raises(ValueError, match="outside"):
+            self.extract(tmp_path, [self.member(name)])
+        if directory_link:
+            assert list(outside.iterdir()) == []
+        else:
+            assert outside.read_text() == "unchanged"
+
+    @pytest.mark.parametrize("kind", [tarfile.SYMTYPE, tarfile.LNKTYPE])
+    def test_link_escape(self, tmp_path: Path, kind: bytes) -> None:
+        with pytest.raises(ValueError, match=r"outside|Symlink"):
+            self.extract(tmp_path, [self.member("nested/link", kind, "../../outside")])
+        assert not (tmp_path / "outside").exists()
+
+    @pytest.mark.parametrize("kind", [tarfile.CHRTYPE, tarfile.BLKTYPE, tarfile.FIFOTYPE])
+    def test_special_member(self, tmp_path: Path, kind: bytes) -> None:
+        with pytest.raises(ValueError, match="Device"):
+            self.extract(tmp_path, [self.member("special", kind)])
+        assert not (tmp_path / "root/special").exists()
+
+    def test_safe_files_and_links(self, tmp_path: Path) -> None:
+        self.extract(
+            tmp_path,
+            [
+                self.member("nested/file"),
+                self.member("nested/link", tarfile.SYMTYPE, "file"),
+                self.member("hardlink", tarfile.LNKTYPE, "nested/file"),
+            ],
+        )
+        for name in ["nested/file", "nested/link", "hardlink"]:
+            assert (tmp_path / "root" / name).read_bytes() == b"x"
+
+    @pytest.mark.parametrize("capability", ["data_filter", "LinkFallbackError"])
+    def test_missing_filter_fails_closed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capability: str
+    ) -> None:
+        monkeypatch.delattr(tarfile, capability)
+        with pytest.raises(RuntimeError, match=r"requires.*data_filter"):
+            self.extract(tmp_path, [self.member("file")])
+        assert not (tmp_path / "root").exists()
+
+    def test_link_fallback_is_filtered(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        def unavailable_symlink(*_args: object) -> None:
+            raise OSError
+
+        monkeypatch.setattr("os.symlink", unavailable_symlink)
+        members = [self.member("link", tarfile.SYMTYPE, "target"), self.member("target", tarfile.FIFOTYPE)]
+        with pytest.raises(ValueError, match="special file"):
+            self.extract(tmp_path, members, errorlevel=0)
+        assert not (tmp_path / "root/link").exists()
+        assert not (tmp_path / "root/target").exists()
