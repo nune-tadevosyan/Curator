@@ -38,6 +38,11 @@ class WhisperHallucinationStage(ProcessingStage[AudioTask, AudioTask]):
     - High char rate: word-chars / duration > max_char_rate (impossible speech rate; short audio
       with dense confabulated text, e.g. Whisper generating a full sentence over 0.1 s).
 
+    ``repeated_min_word_rate`` (words per second of the entry's duration, default 0 = off) limits
+    the repeated n-grams check to text that is at least that dense. A long-form chunk in which the
+    speaker only listens ("Mhm. Yeah. Mhm." in 50 s) is sparse and repeats its few words; a
+    hallucinated loop fills the audio. With the limit set, the sparse case is not flagged.
+
     The two word-level checks (repeated n-grams, long word) are skipped for languages written
     in scriptio continua (``SCRIPTIO_CONTINUA_LANGUAGE_CODES``), where whitespace tokenization
     produces a single token and makes them meaningless. The character-level checks still apply.
@@ -50,6 +55,7 @@ class WhisperHallucinationStage(ProcessingStage[AudioTask, AudioTask]):
 
     common_hall_file: str = ""
     unique_words_threshold: float = 0.4
+    repeated_min_word_rate: float = 0.0
     long_word_threshold: int = 25
     agglutinative_long_word_threshold: int = 35
     long_word_rel_threshold: float = 3.0
@@ -150,7 +156,9 @@ class WhisperHallucinationStage(ProcessingStage[AudioTask, AudioTask]):
         # Both checks are word-level by construction, so skip them rather than report noise.
         # ``_frequent_single_word`` and ``_high_char_rate`` operate on characters and stay active.
         word_based_applicable = not self._is_scriptio_continua(task)
-        repeated = self._repeated_ngrams(words) if word_based_applicable else False
+        # A sparse entry (few words over a long duration) is back-channels, not a repetition loop.
+        dense = self.repeated_min_word_rate <= 0 or duration <= 0 or len(words) / duration >= self.repeated_min_word_rate
+        repeated = self._repeated_ngrams(words) if word_based_applicable and dense else False
         long_w = (
             self._long_word(words, threshold=long_word_thresh, skip_relative=is_agglutinative)
             if word_based_applicable

@@ -207,3 +207,21 @@ def test_scriptio_continua_still_flags_high_char_rate(tmp_path: Path) -> None:
     task = AudioTask(data={_TEXT_KEY: "字" * 100, _SKIP_KEY: "", "language": "ja", "duration": 1.0})
     result = stage.process(task)
     assert "Hallucination" in result.data[_SKIP_KEY]
+
+
+def test_sparse_backchannels_not_flagged_with_min_word_rate(tmp_path: Path) -> None:
+    """A long chunk with a few repeated back-channels is not a repetition loop."""
+    text = "Mhm. Yeah. Yeah. Mhm. Mhm. Yeah. Mhm. Mhm."
+    stage = _make_stage(tmp_path, [], repeated_min_word_rate=1.0)
+    result = stage.process(AudioTask(data={_TEXT_KEY: text, _SKIP_KEY: "", "duration": 52.6}))
+    assert result.data[_SKIP_KEY] == ""
+    # Without the limit (default) the same entry is flagged, as before.
+    default = _make_stage(tmp_path, [])
+    result = default.process(AudioTask(data={_TEXT_KEY: text, _SKIP_KEY: "", "duration": 52.6}))
+    assert "Hallucination" in result.data[_SKIP_KEY]
+
+
+def test_dense_repetition_still_flagged_with_min_word_rate(tmp_path: Path) -> None:
+    stage = _make_stage(tmp_path, [], repeated_min_word_rate=1.0)
+    task = AudioTask(data={_TEXT_KEY: "yes yes yes yes yes yes", _SKIP_KEY: "", "duration": 2.0})
+    assert "Hallucination" in stage.process(task).data[_SKIP_KEY]

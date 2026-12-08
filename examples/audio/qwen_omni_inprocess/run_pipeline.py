@@ -321,6 +321,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:  # noqa: PLR0915
         help="Unique-word ratio threshold for repeated n-gram hallucination detection.",
     )
     tf.add_argument(
+        "--repeated_min_word_rate",
+        type=float,
+        default=0.0,
+        help="Apply the repeated n-gram check only to text with at least this many words per second of audio "
+        "(0 = always). Set to about 1.0 for long-form chunks, where a listening stretch of back-channels "
+        "('Mhm. Yeah. Mhm.' in 50 s) is otherwise flagged as a hallucination.",
+    )
+    tf.add_argument(
         "--long_word_threshold",
         type=int,
         default=25,
@@ -988,6 +996,7 @@ def main() -> None:  # noqa: C901, PLR0912, PLR0915
             text_key=primary_text_key,
             language_key=args.source_lang_key,
             unique_words_threshold=args.unique_words_threshold,
+            repeated_min_word_rate=args.repeated_min_word_rate,
             long_word_threshold=args.long_word_threshold,
             long_word_rel_threshold=args.long_word_rel_threshold,
             max_char_rate=args.max_char_rate,
@@ -1106,6 +1115,7 @@ def main() -> None:  # noqa: C901, PLR0912, PLR0915
                     overwrite=True,
                     recovery_value="Recovered:ASR",
                     unique_words_threshold=args.unique_words_threshold,
+                    repeated_min_word_rate=args.repeated_min_word_rate,
                     long_word_threshold=args.long_word_threshold,
                     long_word_rel_threshold=args.long_word_rel_threshold,
                     max_char_rate=args.max_char_rate,

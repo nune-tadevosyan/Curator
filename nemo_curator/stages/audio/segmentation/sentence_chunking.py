@@ -341,7 +341,8 @@ def plan_sentence_chunks(
         Chunks in order, each with ``start``, ``end``, ``cut_kind`` (how the chunk ends:
         ``sentence`` / ``sentence_in_speech`` / ``clause`` / ``phrase`` / ``word``, or ``end``
         for the last chunk), ``cut_pause`` (silence after the chunk in seconds, ``None`` for
-        the last chunk) and ``text`` (the words of the chunk).
+        the last chunk), ``speech`` (seconds of VAD speech inside the chunk; the rest of the
+        chunk is silence) and ``text`` (the words of the chunk).
     """
     pieces = [(float(segment["start"]), float(segment["end"])) for segment in segments]
     timed = sorted(((str(w), float(s), float(e)) for w, s, e in words), key=lambda word: word[1] + word[2])
@@ -358,6 +359,13 @@ def plan_sentence_chunks(
             pauses.append(gap_end - gap_start + pause_padding)
     chunks = plan_chunks(pieces, kinds, pauses, max_duration, costs)
     return [
-        {"start": chunk["start"], "end": chunk["end"], "cut_kind": chunk["kind"], "cut_pause": chunk["pause"], "text": text}
+        {
+            "start": chunk["start"],
+            "end": chunk["end"],
+            "cut_kind": chunk["kind"],
+            "cut_pause": chunk["pause"],
+            "speech": round(sum(end - start for start, end in pieces if chunk["start"] <= start and end <= chunk["end"]), 3),
+            "text": text,
+        }
         for chunk, text in zip(chunks, chunk_texts(chunks, timed))
     ]

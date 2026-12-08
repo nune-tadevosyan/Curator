@@ -197,3 +197,12 @@ class TestSentenceChunking(unittest.TestCase):
         chunks = cs.plan_sentence_chunks(segments, [], 30.0, pause_padding=0.2)
         self.assertEqual([(c["start"], c["end"], c["text"]) for c in chunks], [(0.0, 20.0, ""), (22.0, 31.0, "")])
         self.assertEqual(cs.plan_sentence_chunks([], [], 30.0), [])
+
+    def test_speech_time_excludes_the_silence_inside_a_chunk(self) -> None:
+        # A listening stretch: 1 s of speech, 20 s of silence, 9 s of speech, all in one chunk.
+        segments = [{"start": 0.0, "end": 9.8}, {"start": 30.0, "end": 31.0}, {"start": 40.0, "end": 49.0}]
+        words = [("Hi.", 9.0, 9.7), ("Mhm.", 30.2, 30.8), ("Ok.", 48.0, 48.9)]
+        chunks = cs.plan_sentence_chunks(segments, words, 60.0, 0.2)
+        self.assertEqual(len(chunks), 1)
+        self.assertEqual((chunks[0]["start"], chunks[0]["end"]), (0.0, 49.0))
+        self.assertAlmostEqual(chunks[0]["speech"], 19.8)

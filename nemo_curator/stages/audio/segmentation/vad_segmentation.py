@@ -164,7 +164,7 @@ class VADSegmentationStage(ProcessingStage[AudioTask, AudioTask]):
             ``sentence_chunking``). Needs the timed words of the whole recording in
             ``task.data[words_key]``: run ``WordTimestampsStage`` before this stage. Use a
             small ``min_interval_ms`` (e.g. 200) so every pause is a possible cut. Each
-            output gets ``cut_kind``, ``cut_pause`` and ``chunk_asr_text``. Cannot be
+            output gets ``cut_kind``, ``cut_pause``, ``speech_duration`` and ``chunk_asr_text``. Cannot be
             combined with ``merge_max_duration_sec``.
         sentence_min_word_gap_sec: Smallest gap between two words for a cut after a
             sentence end where the VAD found no silence.
@@ -405,6 +405,7 @@ class VADSegmentationStage(ProcessingStage[AudioTask, AudioTask]):
             segment_data["cut_kind"] = segment["cut_kind"]
             segment_data["cut_pause"] = segment["cut_pause"]
             segment_data["chunk_asr_text"] = segment["text"]
+            segment_data["speech_duration"] = segment["speech"]
 
         diar_segments = item.get("diar_segments")
         if diar_segments is not None:
