@@ -225,3 +225,28 @@ def test_dense_repetition_still_flagged_with_min_word_rate(tmp_path: Path) -> No
     stage = _make_stage(tmp_path, [], repeated_min_word_rate=1.0)
     task = AudioTask(data={_TEXT_KEY: "yes yes yes yes yes yes", _SKIP_KEY: "", "duration": 2.0})
     assert "Hallucination" in stage.process(task).data[_SKIP_KEY]
+
+
+def _recovery_stage(tmp_path: Path, **kwargs) -> WhisperHallucinationStage:
+    return _make_stage(tmp_path, [], name="WhisperHallucination_asr", overwrite=True, recovery_value="Recovered:ASR", **kwargs)
+
+
+def test_confirm_only_does_not_flag_entry_the_primary_passed(tmp_path: Path) -> None:
+    """The recovery text trips a check but the primary passed: the entry stays usable, the note records it."""
+    data = {_TEXT_KEY: "yes yes yes yes yes yes", _SKIP_KEY: "", "duration": 2.0}
+    result = _recovery_stage(tmp_path, confirm_only=True).process(AudioTask(data=dict(data)))
+    assert result.data[_SKIP_KEY] == ""
+    assert "hallucination (repeated_ngrams)" in result.data["additional_notes"]["WhisperHallucination_asr"]
+    # Default behaviour is unchanged: the recovery check raises its own flag.
+    result = _recovery_stage(tmp_path).process(AudioTask(data=dict(data)))
+    assert result.data[_SKIP_KEY] == "Hallucination:WhisperHallucination_asr"
+
+
+def test_confirm_only_still_confirms_and_recovers_a_primary_flag(tmp_path: Path) -> None:
+    flagged = "Hallucination:WhisperHallucination_primary"
+    stage = _recovery_stage(tmp_path, confirm_only=True)
+    confirmed = stage.process(AudioTask(data={_TEXT_KEY: "yes yes yes yes yes yes", _SKIP_KEY: flagged, "duration": 2.0}))
+    assert confirmed.data[_SKIP_KEY] == "Hallucination:WhisperHallucination_asr"
+    recovered = stage.process(AudioTask(data={_TEXT_KEY: "the cat sat on the mat today", _SKIP_KEY: flagged, "duration": 2.0}))
+    assert recovered.data[_SKIP_KEY] == ""
+    assert recovered.data["additional_notes"]["WhisperHallucination_asr"] == "recovered:asr"

@@ -329,6 +329,13 @@ def _build_arg_parser() -> argparse.ArgumentParser:  # noqa: PLR0915
         "('Mhm. Yeah. Mhm.' in 50 s) is otherwise flagged as a hallucination.",
     )
     tf.add_argument(
+        "--recovery_flag_confirm_only",
+        action="store_true",
+        help="The hallucination check on the recovery model's text only confirms or clears a flag the primary "
+        "check raised; it does not skip an entry whose primary text passed (that text is the one used). "
+        "Recommended for long-form chunks, where one skipped chunk costs the whole recording.",
+    )
+    tf.add_argument(
         "--long_word_threshold",
         type=int,
         default=25,
@@ -1116,6 +1123,7 @@ def main() -> None:  # noqa: C901, PLR0912, PLR0915
                     recovery_value="Recovered:ASR",
                     unique_words_threshold=args.unique_words_threshold,
                     repeated_min_word_rate=args.repeated_min_word_rate,
+                    confirm_only=args.recovery_flag_confirm_only,
                     long_word_threshold=args.long_word_threshold,
                     long_word_rel_threshold=args.long_word_rel_threshold,
                     max_char_rate=args.max_char_rate,

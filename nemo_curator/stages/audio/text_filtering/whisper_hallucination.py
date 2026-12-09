@@ -51,11 +51,19 @@ class WhisperHallucinationStage(ProcessingStage[AudioTask, AudioTask]):
     which stage instance produced the flag.  By default an already non-empty
     value is preserved; set ``overwrite=True`` to allow overwriting (used by
     the ASR recovery hallucination re-check).
+
+    ``confirm_only`` (default False) is for that re-check: the stage then never raises a flag of
+    its own. An entry the primary check passed keeps an empty ``_skipme`` even when the recovery
+    text looks hallucinated, because the primary text is the one that is used; the finding is
+    still written to the notes. An entry the primary check flagged is confirmed or recovered as
+    before. Without it, a clean primary transcript is skipped whenever the recovery model's
+    transcript of the same audio trips a check.
     """
 
     common_hall_file: str = ""
     unique_words_threshold: float = 0.4
     repeated_min_word_rate: float = 0.0
+    confirm_only: bool = False
     long_word_threshold: int = 25
     agglutinative_long_word_threshold: int = 35
     long_word_rel_threshold: float = 3.0
@@ -185,7 +193,7 @@ class WhisperHallucinationStage(ProcessingStage[AudioTask, AudioTask]):
             logger.debug(
                 f"[{self.name}] flagged ({','.join(reasons)}) dur={duration:.2f}s: {text[:80]!r}"
             )
-            if was_flagged or not current_flag:
+            if was_flagged or (not current_flag and not self.confirm_only):
                 task.data[self.skip_me_key] = f"Hallucination:{self.name}"
             set_note(task.data, self.name, f"hallucination ({', '.join(reasons)})", self.notes_key)
         elif self.overwrite and was_flagged:
