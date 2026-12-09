@@ -58,6 +58,59 @@ probabilities and the Sortformer segments (`longform_cuts.plan_longform_cuts`). 
 kept between a minimum and the maximum and pulled towards a target; by default the minimum is 0.4
 and the target 0.8 of the maximum.
 
+### Activity head and speakers of the diarization model
+
+A Sortformer model with an activity head, such as `nvidia/Nemotron-3-Diarization`, scores every
+10 ms frame as silence, one speaker or overlap. Two options use it in both rules:
+
+- `--vad_speech_source activity` takes the speech probabilities from that head (`1 - P(silence)`)
+  in place of Silero. `InferenceSortformerStage(store_activity=True)` keeps them from the
+  diarization forward pass, so no extra pass is run and Silero is not loaded.
+  - `sentence`: the probabilities are read on Silero's 32 ms grid and turned into speech segments
+    with the same thresholds, minimum silence and padding.
+  - `vad_sortformer`: the planner runs on the head's probabilities and the same model's speakers.
+- `--vad_sentence_speakers` adds the speakers to the `sentence` rule. A silence between two
+  different speakers is a free cut unless a word is timed across it (`cut_kind` is
+  `speaker_change`). A silence in which a speaker is still active costs 3 more
+  (`--vad_sentence_speaker_active_cost`). Speakers are read 0.5 s on each side of the silence
+  (`--vad_sentence_speaker_window_sec`).
+
+With either option `--longform_chunking auto` keeps the diarization stage for the `sentence` rule
+too. The model card's offline streaming settings are `--sortformer_chunk_len 340
+--sortformer_chunk_right_context 40 --sortformer_fifo_len 40 --sortformer_spkcache_update_period 300`.
+
+```bash
+python examples/audio/metadata_extraction/run_metadata_extraction.py \
+    --data_config data.yaml --output_dir out --language de \
+    --longform_chunking auto \
+    --vad_speech_source activity --vad_sentence_speakers \
+    --min_interval_ms 300 --speech_pad_ms 100 --min_duration_sec 0.25 --max_duration_sec 60 \
+    --vad_sentence_max_duration_sec 60 --vad_sentence_in_speech_cost -1 \
+    --word_timestamps_model nvidia/parakeet-tdt-0.6b-v3 \
+    --vad_planner_max_duration_sec 60 --vad_planner_min_pause_sec 0.3 \
+    --sortformer_model /path/to/Nemotron-3-Diarization.nemo \
+    --sortformer_chunk_len 340 --sortformer_chunk_right_context 40 \
+    --sortformer_fifo_len 40 --sortformer_spkcache_update_period 300 \
+    --skip_langid --no_save_audio
+```
+
+Share of cuts at a sentence end of the human reference, 60 s maximum, mean over seven languages
+(en de es fr it pt ru). DavidAI counts a cut between two human turns as a sentence end, which
+favours cuts at speaker changes, and the diarization model lists DavidAI among its training data;
+the long-form column is the fairer one. Differences below 2 points are within the noise.
+
+| Rule | DavidAI two-speaker mix | DavidAI per channel | Long-form |
+|---|---|---|---|
+| `sentence` (Silero + Parakeet) | 68.8% | 73.9% | 71.0% |
+| `sentence` with the activity head and speakers | 75.5% | 78.4% | 71.7% |
+| `vad_sortformer` (Silero + Sortformer v2.1) | 64.8% | 71.9% | 60.4% |
+| `vad_sortformer` with the activity head and its speakers | 64.0% | 71.1% | 61.6% |
+
+The speaker settings of the `sentence` rule keep their defaults (change cost 0, no minimum turn,
+active cost 3, window 0.5 s). A search over 136 combinations, chosen on half of the recordings and
+checked on the other half, moved the share by 0.3 points or less, and the best combination was
+within noise of the rule without speakers (-0.1 points, 95% interval -0.3 to +0.2).
+
 ## Recommended settings
 
 | Setting | Value | Why |

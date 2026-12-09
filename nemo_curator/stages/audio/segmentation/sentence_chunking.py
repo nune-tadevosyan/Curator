@@ -39,6 +39,18 @@ So a cut inside a sentence is made only when the sentence is longer than the max
 and a cut without a VAD silence only when no sentence ends in a silence where one is needed.
 A negative ``Costs.in_speech`` turns the cuts without a VAD silence off.
 
+With a speaker diarization of the recording (``diarization``), a VAD silence is also looked at
+through its speakers, ``speaker_window`` seconds on each side:
+
+    a different speaker after the silence than before it, no word timed across it
+        (a turn ends where the next speaker starts)                           Costs.speaker_change  0
+        used where it is cheaper than what the punctuation says; reported as ``speaker_change``
+    otherwise, a speaker is active in the middle of the silence
+        (the diarizer hears speech where the VAD heard none)                + Costs.speaker_active  3
+
+Speaker segments shorter than ``speaker_min_turn`` ("Mhm" while the other one talks) are not
+counted as a change of speaker. A negative ``Costs.speaker_change`` turns the speaker change off.
+
 This module has no third-party imports.
 """
 
@@ -49,6 +61,7 @@ from dataclasses import dataclass
 
 KIND_SENTENCE = "sentence"
 KIND_IN_SPEECH = "sentence_in_speech"  # a sentence end with no VAD silence, cut between two words
+KIND_SPEAKER = "speaker_change"  # a VAD silence between two different speakers (needs a diarization)
 KIND_CLAUSE = "clause"
 KIND_PHRASE = "phrase"
 KIND_WORD = "word"
@@ -145,16 +158,21 @@ class Costs:
     word: float = 40.0
     short_pause: float = 0.5
     chunk: float = 1.0
+    speaker_change: float = 0.0
+    speaker_active: float = 3.0
 
-    def cut(self, kind: str, pause: float) -> float:
-        base = {
+    def base(self, kind: str) -> float:
+        return {
             KIND_SENTENCE: 0.0,
             KIND_IN_SPEECH: self.in_speech,
+            KIND_SPEAKER: self.speaker_change,
             KIND_CLAUSE: self.clause,
             KIND_PHRASE: self.phrase,
             KIND_WORD: self.word,
         }[kind]
-        return base + self.short_pause * max(0.0, 1.0 - pause / _LONG_PAUSE_SEC)
+
+    def cut(self, kind: str, pause: float) -> float:
+        return self.base(kind) + self.short_pause * max(0.0, 1.0 - pause / _LONG_PAUSE_SEC)
 
 
 def _base_language(language: str | None) -> str:
@@ -260,18 +278,51 @@ def split_at_sentence_ends(
     return pieces, used
 
 
-def plan_chunks(
+def speakers_at_gap(
+    diarization: list[tuple[float, float, str]], gap_start: float, gap_end: float, window: float
+) -> tuple[bool, bool]:
+    """``(speaker_change, active)`` for the silence ``[gap_start, gap_end]``.
+
+    ``speaker_change``: somebody speaks in the ``window`` seconds before the silence, somebody in
+    the ``window`` seconds after it, and nobody in both. ``active``: a speaker segment covers the
+    middle of the silence. ``diarization`` is ``(start, end, speaker)`` triples.
+    """
+    before = {speaker for start, end, speaker in diarization if start < gap_start + 0.05 and end > gap_start - window}
+    after = {speaker for start, end, speaker in diarization if start < gap_end + window and end > gap_end - 0.05}
+    middle = (gap_start + gap_end) / 2
+    active = any(start <= middle <= end for start, end, _ in diarization)
+    return bool(before) and bool(after) and before.isdisjoint(after), active
+
+
+def _segments_near(segments: list[tuple[float, float, str]], reach: float):  # noqa: ANN202
+    """A function giving the segments within ``reach`` seconds of a silence, for silences asked in time order."""
+    live: list[tuple[float, float, str]] = []
+    following = 0
+
+    def near(gap_start: float, gap_end: float) -> list[tuple[float, float, str]]:
+        nonlocal live, following
+        while following < len(segments) and segments[following][0] < gap_end + reach:
+            live.append(segments[following])
+            following += 1
+        live = [segment for segment in live if segment[1] > gap_start - reach]
+        return live
+
+    return near
+
+
+def plan_chunks(  # noqa: PLR0913
     segments: list[tuple[float, float]],
     kinds: list[str],
     pauses: list[float],
     max_duration: float,
     costs: Costs = Costs(),
+    extra: list[float] | None = None,
 ) -> list[dict]:
     """Group consecutive segments into chunks of at most ``max_duration`` at the lowest total cost.
 
-    ``kinds[k]`` and ``pauses[k]`` describe the gap after segment ``k``. A single segment longer
-    than ``max_duration`` is kept as one chunk. Returns chunks with ``start``, ``end``, ``kind``
-    and ``pause``.
+    ``kinds[k]`` and ``pauses[k]`` describe the gap after segment ``k``; ``extra[k]`` is added to
+    the cost of a cut there. A single segment longer than ``max_duration`` is kept as one chunk.
+    Returns chunks with ``start``, ``end``, ``kind`` and ``pause``.
     """
     count = len(segments)
     if not count:
@@ -280,7 +331,7 @@ def plan_chunks(
     best = [0.0] + [float("inf")] * count
     first = [0] * (count + 1)
     for end in range(1, count + 1):
-        cut_cost = costs.cut(kinds[end - 1], pauses[end - 1]) if end < count else 0.0
+        cut_cost = costs.cut(kinds[end - 1], pauses[end - 1]) + (extra[end - 1] if extra else 0.0) if end < count else 0.0
         start = end - 1
         while start >= 0 and (start == end - 1 or segments[end - 1][1] - segments[start][0] <= max_duration):
             cost = best[start] + costs.chunk + cut_cost
@@ -314,7 +365,7 @@ def chunk_texts(chunks: list[dict], words: list[tuple[str, float, float]]) -> li
     return [" ".join(part) for part in texts]
 
 
-def plan_sentence_chunks(
+def plan_sentence_chunks(  # noqa: PLR0913
     segments: list[dict[str, float]],
     words: list,
     max_duration: float,
@@ -322,6 +373,9 @@ def plan_sentence_chunks(
     costs: Costs = Costs(),
     min_word_gap: float = 0.16,
     language: str | None = None,
+    diarization: list | None = None,
+    speaker_window: float = 0.5,
+    speaker_min_turn: float = 0.0,
 ) -> list[dict]:
     """Chunks for one recording from its VAD segments and its timed words.
 
@@ -336,11 +390,16 @@ def plan_sentence_chunks(
         min_word_gap: Smallest gap in seconds between two words for a cut without a VAD silence.
         language: Language code of the recording, for sentence-end marks that are specific to
             one language (Greek ``;``, Armenian ``:``). ``None``: shared marks only.
+        diarization: ``(start, end, speaker)`` triples for the whole recording. ``None`` or
+            empty: the speakers are not used.
+        speaker_window: Seconds on each side of a VAD silence in which the speakers are read.
+        speaker_min_turn: Speaker segments shorter than this many seconds do not count as a
+            change of speaker.
 
     Returns:
         Chunks in order, each with ``start``, ``end``, ``cut_kind`` (how the chunk ends:
-        ``sentence`` / ``sentence_in_speech`` / ``clause`` / ``phrase`` / ``word``, or ``end``
-        for the last chunk), ``cut_pause`` (silence after the chunk in seconds, ``None`` for
+        ``sentence`` / ``sentence_in_speech`` / ``speaker_change`` / ``clause`` / ``phrase`` /
+        ``word``, or ``end`` for the last chunk), ``cut_pause`` (silence after the chunk in seconds, ``None`` for
         the last chunk), ``speech`` (seconds of VAD speech inside the chunk; the rest of the
         chunk is silence) and ``text`` (the words of the chunk).
     """
@@ -350,14 +409,28 @@ def plan_sentence_chunks(
     if timed and costs.in_speech >= 0:
         pieces, splits = split_at_sentence_ends(pieces, timed, min_word_gap, language)
     kinds = classify_gaps(pieces, timed, language) if timed else [KIND_PHRASE] * (len(pieces) - 1)
+    speakers = sorted((float(start), float(end), str(speaker)) for start, end, speaker in diarization or ())
+    reach = max(speaker_window, 0.05)
+    near = _segments_near(speakers, reach)
+    near_turns = _segments_near([s for s in speakers if s[1] - s[0] >= speaker_min_turn], reach)
     pauses = []
+    extra = [0.0] * len(kinds)
     for index, ((_, gap_start), (gap_end, _)) in enumerate(zip(pieces, pieces[1:])):
         if gap_start == gap_end and gap_start in splits:
             kinds[index] = KIND_IN_SPEECH
             pauses.append(splits[gap_start])
-        else:
-            pauses.append(gap_end - gap_start + pause_padding)
-    chunks = plan_chunks(pieces, kinds, pauses, max_duration, costs)
+            continue
+        pauses.append(gap_end - gap_start + pause_padding)
+        if speakers:
+            speaker_change, _ = speakers_at_gap(near_turns(gap_start, gap_end), gap_start, gap_end, speaker_window)
+            _, active = speakers_at_gap(near(gap_start, gap_end), gap_start, gap_end, speaker_window)
+            if speaker_change and kinds[index] != KIND_WORD and costs.speaker_change >= 0:
+                # Only where it is cheaper: a sentence end in a silence already costs nothing.
+                if costs.speaker_change < costs.base(kinds[index]):
+                    kinds[index] = KIND_SPEAKER
+            elif active:
+                extra[index] = costs.speaker_active
+    chunks = plan_chunks(pieces, kinds, pauses, max_duration, costs, extra)
     return [
         {
             "start": chunk["start"],

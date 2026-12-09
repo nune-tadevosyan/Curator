@@ -15,6 +15,7 @@
 import pickle
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 import torch
 
@@ -396,6 +397,105 @@ class TestVADSegmentationStage:
             VADSegmentationStage(planner_max_duration_sec=40.0, merge_max_duration_sec=40.0)
         with pytest.raises(ValueError, match="TensorRT"):
             VADSegmentationStage(planner_max_duration_sec=40.0, backend="tensorrt", tensorrt_engine_path="x.plan")
+
+    @staticmethod
+    def _activity(seconds: int, pauses: list[tuple[float, float]]) -> np.ndarray:
+        """Speech probability per 10 ms frame, as the activity head of a diarization model gives it."""
+        activity = np.full(seconds * 100, 0.95, dtype=np.float32)
+        for start, end in pauses:
+            activity[int(start * 100) : int(end * 100)] = 0.01
+        return activity
+
+    @patch("nemo_curator.stages.audio.segmentation.vad_segmentation.load_silero_vad")
+    def test_stored_probabilities_and_speakers_drive_the_sentence_rule(self, mock_load_vad: MagicMock) -> None:
+        sr = 16000
+        # No word ends a sentence before the last one; the speaker changes in the silence at 20-22 s.
+        words = [["so", 9.0, 9.8], ["done", 19.0, 19.8], ["And", 27.0, 27.8], ["over.", 39.0, 39.8]]
+        task = AudioTask(
+            data={
+                "waveform": torch.randn(1, sr * 45),
+                "sample_rate": sr,
+                "word_timestamps": words,
+                "diar_segments": [
+                    {"start": 0.0, "end": 20.0, "speaker": "A"},
+                    {"start": 22.0, "end": 40.0, "speaker": "B"},
+                ],
+                "speech_activity": self._activity(45, [(10.0, 12.0), (20.0, 22.0), (28.0, 29.0), (40.0, 45.0)]),
+            },
+            task_id="test",
+            dataset_name="test",
+        )
+
+        stage = VADSegmentationStage(
+            min_interval_ms=300,
+            min_duration_sec=0.25,
+            speech_pad_ms=100,
+            sentence_max_duration_sec=30.0,
+            sentence_speakers=True,
+            speech_probability_key="speech_activity",
+            resources=Resources(cpus=1.0),
+        )
+        stage.setup()
+        result = stage.process(task)
+
+        mock_load_vad.assert_not_called()
+        assert [seg.data["cut_kind"] for seg in result] == ["speaker_change", "end"]
+        spans = [(seg.data["start_ms"] / 1000, seg.data["end_ms"] / 1000) for seg in result]
+        assert spans[0] == pytest.approx((0.0, 20.1), abs=0.15)
+        assert spans[1] == pytest.approx((21.9, 40.1), abs=0.15)
+        assert [seg.data["num_speakers"] for seg in result] == [1, 1]
+        assert all("speech_activity" not in seg.data for seg in result)
+
+    @patch("nemo_curator.stages.audio.segmentation.vad_segmentation.load_silero_vad")
+    def test_stored_probabilities_drive_the_planner(self, mock_load_vad: MagicMock) -> None:
+        sr = 16000
+        task = AudioTask(
+            data={
+                "waveform": torch.randn(1, sr * 100),
+                "sample_rate": sr,
+                "diar_segments": [
+                    {"start": 0.0, "end": 30.0, "speaker": "A"},
+                    {"start": 31.0, "end": 62.0, "speaker": "B"},
+                    {"start": 63.5, "end": 100.0, "speaker": "A"},
+                ],
+                "speech_activity": self._activity(100, [(30.0, 31.0), (62.0, 63.5)]),
+            },
+            task_id="test",
+            dataset_name="test",
+        )
+
+        stage = VADSegmentationStage(
+            planner_max_duration_sec=40.0,
+            planner_min_pause_sec=0.3,
+            speech_probability_key="speech_activity",
+            resources=Resources(cpus=1.0),
+        )
+        stage.setup()
+        result = stage.process(task)
+
+        mock_load_vad.assert_not_called()
+        spans = [(seg.data["start_ms"] / 1000, seg.data["end_ms"] / 1000) for seg in result]
+        assert len(spans) == 3
+        assert spans[0][0] == 0.0
+        assert spans[-1][1] == 100.0
+        assert 30.0 <= spans[0][1] <= 31.0
+        assert 62.0 <= spans[1][1] <= 63.5
+        assert all("speech_activity" not in seg.data for seg in result)
+
+    def test_missing_stored_probabilities_fail_the_run(self) -> None:
+        task = AudioTask(data={"waveform": torch.randn(1, 32000), "sample_rate": 16000}, task_id="t", dataset_name="t")
+        stage = VADSegmentationStage(speech_probability_key="speech_activity", resources=Resources(cpus=1.0))
+        stage.setup()
+        with pytest.raises(ValueError, match="store_activity=True"):
+            stage.process(task)
+
+    def test_rejects_speaker_and_stored_probability_options_it_cannot_use(self) -> None:
+        with pytest.raises(ValueError, match="requires sentence_max_duration_sec"):
+            VADSegmentationStage(sentence_speakers=True)
+        with pytest.raises(ValueError, match="TensorRT"):
+            VADSegmentationStage(
+                speech_probability_key="speech_activity", backend="tensorrt", tensorrt_engine_path="x"
+            )
 
     def test_rejects_invalid_merge_pause_tiers(self) -> None:
         with pytest.raises(ValueError, match="requires merge_max_duration_sec"):

@@ -206,3 +206,67 @@ class TestSentenceChunking(unittest.TestCase):
         self.assertEqual(len(chunks), 1)
         self.assertEqual((chunks[0]["start"], chunks[0]["end"]), (0.0, 49.0))
         self.assertAlmostEqual(chunks[0]["speech"], 19.8)
+
+    # Four segments of 9.8 s with 0.2 s gaps; the words say nothing about where a sentence ends.
+    FOUR = [{"start": 10.0 * k, "end": 10.0 * k + 9.8} for k in range(4)]
+
+    def test_silence_between_two_speakers_is_a_free_cut(self) -> None:
+        words = [(text, 10.0 * k + 9.0, 10.0 * k + 9.7) for k, text in enumerate(["so", "and", "then", "end."])]
+        diarization = [(0.0, 19.8, "A"), (20.0, 39.8, "B")]
+        chunks = cs.plan_sentence_chunks(self.FOUR, words, 30.0, 0.2, diarization=diarization)
+        self.assertEqual(
+            [(c["start"], c["end"], c["cut_kind"]) for c in chunks],
+            [(0.0, 19.8, "speaker_change"), (20.0, 39.8, "end")],
+        )
+        # Without the speakers every silence is inside a phrase.
+        plain = cs.plan_sentence_chunks(self.FOUR, words, 30.0, 0.2)
+        self.assertEqual(plain[0]["cut_kind"], "phrase")
+        # A sentence end between two speakers keeps its kind.
+        words[1:3] = [("and.", 19.0, 19.7), ("Then", 29.0, 29.7)]
+        chunks = cs.plan_sentence_chunks(self.FOUR, words, 30.0, 0.2, diarization=diarization)
+        self.assertEqual([c["cut_kind"] for c in chunks], ["sentence", "end"])
+
+    def test_silence_where_a_speaker_is_active_costs_more(self) -> None:
+        segments = self.FOUR[:3]
+        words = [(text, 10.0 * k + 9.0, 10.0 * k + 9.7) for k, text in enumerate(["a,", "b,", "c."])]
+        # One cut is needed; both silences follow a clause end. The diarizer hears speech in one of them.
+        through_first = [(0.0, 15.0, "A"), (20.0, 29.8, "A")]
+        chunks = cs.plan_sentence_chunks(segments, words, 25.0, 0.2, diarization=through_first)
+        self.assertEqual([(c["start"], c["end"]) for c in chunks], [(0.0, 19.8), (20.0, 29.8)])
+        through_second = [(0.0, 9.8, "A"), (10.0, 25.0, "A")]
+        chunks = cs.plan_sentence_chunks(segments, words, 25.0, 0.2, diarization=through_second)
+        self.assertEqual([(c["start"], c["end"]) for c in chunks], [(0.0, 9.8), (10.0, 29.8)])
+
+    def test_speaker_change_does_not_cut_a_word(self) -> None:
+        segments = self.FOUR[:2]
+        words = [("a", 1.0, 2.0), ("long", 9.0, 10.9), ("end.", 19.0, 19.7)]
+        chunks = cs.plan_sentence_chunks(segments, words, 15.0, 0.2, diarization=[(0.0, 9.8, "A"), (10.0, 19.8, "B")])
+        self.assertEqual([c["cut_kind"] for c in chunks], ["word", "end"])
+
+    def test_empty_diarization_changes_nothing(self) -> None:
+        words = [(text, 10.0 * k + 9.0, 10.0 * k + 9.7) for k, text in enumerate(["so,", "and.", "Then", "end."])]
+        self.assertEqual(
+            cs.plan_sentence_chunks(self.FOUR, words, 30.0, 0.2, diarization=[]),
+            cs.plan_sentence_chunks(self.FOUR, words, 30.0, 0.2),
+        )
+
+    def test_short_speaker_segment_is_not_a_change_of_speaker(self) -> None:
+        words = [(text, 10.0 * k + 9.0, 10.0 * k + 9.7) for k, text in enumerate(["so", "and", "then", "end."])]
+        # B only says "Mhm" after the second segment; A goes on.
+        diarization = [(0.0, 19.8, "A"), (20.0, 20.4, "B"), (20.6, 39.8, "A")]
+        chunks = cs.plan_sentence_chunks(self.FOUR, words, 30.0, 0.2, diarization=diarization)
+        self.assertEqual(chunks[0]["cut_kind"], "speaker_change")
+        chunks = cs.plan_sentence_chunks(self.FOUR, words, 30.0, 0.2, diarization=diarization, speaker_min_turn=1.0)
+        self.assertEqual(chunks[0]["cut_kind"], "phrase")
+
+    def test_speaker_change_cost_is_used_only_where_it_is_cheaper(self) -> None:
+        words = [(text, 10.0 * k + 9.0, 10.0 * k + 9.7) for k, text in enumerate(["so", "and,", "then", "end."])]
+        diarization = [(0.0, 19.8, "A"), (20.0, 39.8, "B")]
+
+        def first_kind(cost: float) -> str:
+            costs = cs.Costs(speaker_change=cost)
+            return cs.plan_sentence_chunks(self.FOUR, words, 30.0, 0.2, costs, diarization=diarization)[0]["cut_kind"]
+
+        self.assertEqual(first_kind(3.0), "speaker_change")  # below the clause cost
+        self.assertEqual(first_kind(8.0), "clause")
+        self.assertEqual(first_kind(-1.0), "clause")  # off

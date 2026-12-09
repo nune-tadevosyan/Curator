@@ -353,3 +353,75 @@ class TestWriteRttm:
         stage.process(task)
         assert (tmp_path / "rttm" / "sess_42.rttm").exists()
         assert task.data["rttm_filepath"] == "rttm/sess_42.rttm"
+
+
+def _model_with_activity_head(frames: int = 100) -> MagicMock:
+    """A model whose activity head hears silence in the first half of the longest recording of a batch."""
+    model = MagicMock()
+    model.sortformer_modules = SimpleNamespace(activity_head=object())
+
+    def forward(audio_signal: torch.Tensor, audio_signal_length: torch.Tensor, return_logits: bool = False) -> tuple:  # noqa: ARG001
+        assert return_logits
+        batch = audio_signal.shape[0]
+        activity_logits = torch.zeros(batch, frames, 3)
+        activity_logits[:, : frames // 2, 0] = 10.0
+        activity_logits[:, frames // 2 :, 1] = 10.0
+        return torch.zeros(batch, frames, 4), torch.zeros(batch, frames, 4), activity_logits
+
+    model.forward = forward
+    return model
+
+
+def test_store_activity_keeps_the_speech_probability_of_the_diarization_pass() -> None:
+    model = _model_with_activity_head()
+    model.diarize.side_effect = lambda **_: [
+        ["0.50 1.00 speaker_0"]
+        for _ in [model.forward(audio_signal=torch.zeros(1, 16000), audio_signal_length=torch.tensor([16000]))]
+    ]
+    stage = InferenceSortformerStage(diar_model=model, store_activity=True)
+    stage.setup()
+
+    task = stage.process(AudioTask(data={"audio_filepath": "/test/audio1.wav"}))
+
+    activity = task.data["speech_activity"]
+    assert activity.shape == (100,)
+    assert activity.dtype == "float32"
+    assert activity[:50].max() < 0.01
+    assert activity[50:].min() > 0.99
+    assert task.data["diar_segments"] == [{"start": 0.5, "end": 1.0, "speaker": "speaker_0"}]
+    assert "speech_activity" in stage.outputs()[1]
+
+
+def test_store_activity_drops_the_padding_of_shorter_recordings_in_a_batch() -> None:
+    model = _model_with_activity_head()
+
+    def diarize(**_: object) -> list[list[str]]:
+        model.forward(audio_signal=torch.zeros(2, 16000), audio_signal_length=torch.tensor([8000, 16000]))
+        return [["0.00 0.50 speaker_0"], ["0.50 1.00 speaker_0"]]
+
+    model.diarize.side_effect = diarize
+    stage = InferenceSortformerStage(diar_model=model, store_activity=True, inference_batch_size=2)
+    stage.setup()
+    tasks = [
+        AudioTask(data={"audio_filepath": "/test/short.wav", "duration": 0.5}),
+        AudioTask(data={"audio_filepath": "/test/long.wav", "duration": 1.0}),
+    ]
+
+    stage.process_batch(tasks)
+
+    assert [len(task.data["speech_activity"]) for task in tasks] == [50, 100]
+
+
+def test_store_activity_needs_an_activity_head_and_the_nemo_backend() -> None:
+    model = MagicMock()
+    model.sortformer_modules = SimpleNamespace(activity_head=None)
+    with pytest.raises(ValueError, match="activity head"):
+        InferenceSortformerStage(diar_model=model, store_activity=True).setup()
+    with pytest.raises(ValueError, match="TensorRT"):
+        InferenceSortformerStage(
+            store_activity=True,
+            backend="tensorrt",
+            tensorrt_engine_path="model.plan",
+            tensorrt_config_path="model.json",
+            tensorrt_runtime_module_path="sortformer_modules.py",
+        )

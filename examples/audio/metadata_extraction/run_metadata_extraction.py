@@ -219,6 +219,51 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="With --vad_planner_max_duration_sec: shortest chunk where the audio allows (default 0.4 of the maximum).",
     )
     vad.add_argument(
+        "--vad_planner_min_pause_sec",
+        type=float,
+        default=None,
+        help="With --vad_planner_max_duration_sec: shortest pause the planner may cut in (default 0.15).",
+    )
+    vad.add_argument(
+        "--vad_speech_source",
+        choices=["silero", "activity"],
+        default="silero",
+        help="Where the speech probabilities of every chunking rule come from. 'activity': the activity head "
+        "of the diarization model (--sortformer_model must have one, e.g. nvidia/Nemotron-3-Diarization); "
+        "Silero is not run.",
+    )
+    vad.add_argument(
+        "--vad_sentence_speakers",
+        action="store_true",
+        help="With --vad_sentence_max_duration_sec: also use the speakers of --sortformer_model. A silence "
+        "between two different speakers is a free cut; a silence where a speaker is still active costs more.",
+    )
+    vad.add_argument(
+        "--vad_sentence_speaker_window_sec",
+        type=float,
+        default=0.5,
+        help="With --vad_sentence_speakers: seconds on each side of a silence in which the speakers are read.",
+    )
+    vad.add_argument(
+        "--vad_sentence_speaker_active_cost",
+        type=float,
+        default=3.0,
+        help="With --vad_sentence_speakers: cost added to a cut in a silence where a speaker is active.",
+    )
+    vad.add_argument(
+        "--vad_sentence_speaker_change_cost",
+        type=float,
+        default=0.0,
+        help="With --vad_sentence_speakers: cost of a cut in a silence between two different speakers, used "
+        "where it is below the cost the punctuation gives. Negative: not used.",
+    )
+    vad.add_argument(
+        "--vad_sentence_speaker_min_turn_sec",
+        type=float,
+        default=0.0,
+        help="With --vad_sentence_speakers: speaker segments shorter than this do not count as a change of speaker.",
+    )
+    vad.add_argument(
         "--longform_chunking",
         choices=["auto", "sentence", "vad_sortformer"],
         default=None,
@@ -226,7 +271,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "'sentence': word timestamps + VAD, chunks end at sentence ends (--vad_sentence_max_duration_sec, "
         "--word_timestamps_model). 'vad_sortformer': VAD + diarization (--vad_planner_max_duration_sec, "
         "--sortformer_model). 'auto': 'sentence' when every --language is in --word_timestamps_languages, "
-        "otherwise 'vad_sortformer'; pass the options of both rules. Unset: the options are used as given.",
+        "otherwise 'vad_sortformer'; pass the options of both rules. Unset: the options are used as given. "
+        "With --vad_speech_source activity or --vad_sentence_speakers the 'sentence' rule keeps the "
+        "diarization stage.",
     )
     vad.add_argument(
         "--vad_backend",
@@ -393,6 +440,19 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="GPUs per Sortformer actor (e.g. 1.0 for one full GPU). Overrides sortformer_gpu_memory_gb.",
     )
     diar.add_argument("--sortformer_batch_size", type=int, default=1, help="Sortformer inference batch size.")
+    for name, meaning in (
+        ("chunk_len", "streaming chunk size"),
+        ("chunk_right_context", "right context"),
+        ("fifo_len", "FIFO queue size"),
+        ("spkcache_update_period", "speaker cache update period"),
+        ("spkcache_len", "speaker cache size"),
+    ):
+        diar.add_argument(
+            f"--sortformer_{name}",
+            type=int,
+            default=None,
+            help=f"Sortformer {meaning} in encoder frames (80 ms); unset keeps the model's own value.",
+        )
     diar.add_argument(
         "--sortformer_batch_window",
         type=int,
@@ -514,8 +574,9 @@ def resolve_longform_chunking(args: argparse.Namespace, languages: list[str] | N
             msg = "sentence-end chunking needs --vad_sentence_max_duration_sec and --word_timestamps_model"
             raise ValueError(msg)
         args.vad_planner_max_duration_sec = None
-        args.sortformer_model = None
-        args.sortformer_tensorrt_engine = None
+        if args.vad_speech_source != "activity" and not args.vad_sentence_speakers:
+            args.sortformer_model = None
+            args.sortformer_tensorrt_engine = None
     else:
         if args.vad_planner_max_duration_sec is None or not (args.sortformer_model or args.sortformer_tensorrt_engine):
             msg = "VAD + Sortformer chunking needs --vad_planner_max_duration_sec and --sortformer_model"
@@ -532,6 +593,16 @@ def _build_stages(args: argparse.Namespace, language_filter: list[str] | None) -
     if args.vad_planner_max_duration_sec is not None and not (args.sortformer_model or args.sortformer_tensorrt_engine):
         msg = "--vad_planner_max_duration_sec requires --sortformer_model"
         raise ValueError(msg)
+    use_activity = args.vad_speech_source == "activity"
+    if use_activity and (not args.sortformer_model or args.sortformer_backend != "nemo"):
+        msg = "--vad_speech_source activity requires --sortformer_model with the nemo backend"
+        raise ValueError(msg)
+    if args.vad_sentence_speakers and not (args.sortformer_model or args.sortformer_tensorrt_engine):
+        msg = "--vad_sentence_speakers requires --sortformer_model"
+        raise ValueError(msg)
+    if args.vad_sentence_speakers and args.vad_sentence_max_duration_sec is None:
+        # The planner rule uses the speakers on its own; the option only concerns the sentence rule.
+        args.vad_sentence_speakers = False
     corpus_filter = [args.corpus] if args.corpus else None
     vad_resources = Resources(cpus=1.0)
     if args.vad_backend == "tensorrt":
@@ -574,6 +645,12 @@ def _build_stages(args: argparse.Namespace, language_filter: list[str] | None) -
                 model_name=model_name,
                 model_path=model_path,
                 inference_batch_size=args.sortformer_batch_size,
+                chunk_len=args.sortformer_chunk_len,
+                chunk_right_context=args.sortformer_chunk_right_context,
+                fifo_len=args.sortformer_fifo_len,
+                spkcache_update_period=args.sortformer_spkcache_update_period,
+                spkcache_len=args.sortformer_spkcache_len,
+                store_activity=use_activity,
                 batch_size=sortformer_batch_window,
                 num_workers_override=(
                     args.sortformer_num_workers
@@ -629,9 +706,16 @@ def _build_stages(args: argparse.Namespace, language_filter: list[str] | None) -
             sentence_min_word_gap_sec=args.vad_sentence_min_word_gap_sec,
             sentence_in_speech_cost=args.vad_sentence_in_speech_cost,
             sentence_language=language_filter[0] if language_filter and len(language_filter) == 1 else None,
+            sentence_speakers=args.vad_sentence_speakers,
+            sentence_speaker_window_sec=args.vad_sentence_speaker_window_sec,
+            sentence_speaker_active_cost=args.vad_sentence_speaker_active_cost,
+            sentence_speaker_change_cost=args.vad_sentence_speaker_change_cost,
+            sentence_speaker_min_turn_sec=args.vad_sentence_speaker_min_turn_sec,
             planner_max_duration_sec=args.vad_planner_max_duration_sec,
             planner_target_duration_sec=args.vad_planner_target_duration_sec,
             planner_min_duration_sec=args.vad_planner_min_duration_sec,
+            planner_min_pause_sec=args.vad_planner_min_pause_sec,
+            speech_probability_key="speech_activity" if use_activity else None,
             backend=args.vad_backend,
             tensorrt_engine_path=args.vad_tensorrt_engine,
             batch_size=args.vad_batch_size,

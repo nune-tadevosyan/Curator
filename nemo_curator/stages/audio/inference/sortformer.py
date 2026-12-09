@@ -231,6 +231,13 @@ class InferenceSortformerStage(ProcessingStage[AudioTask, AudioTask]):
         diar_segments_key: Key in output data for diarization segments list.
         num_speakers_key: Key in output data for the number of distinct speakers.
         store_segments: Whether to store the full diar_segments in task.data.
+        store_activity: Also store the speech probability of every output frame of the whole
+            recording, from the model's activity head (``1 - P(silence)``), in
+            ``task.data[activity_key]`` as a float32 array. It comes from the diarization
+            forward pass itself. ``VADSegmentationStage(speech_probability_key=activity_key)``
+            uses it in place of Silero. Needs a model with an activity head, such as
+            ``nvidia/Nemotron-3-Diarization``, and the ``"nemo"`` backend.
+        activity_key: Key in output data for the activity-head speech probabilities.
         rttm_out_dir: Optional directory to write RTTM files. When tasks carry
             ``_shard_key`` metadata, RTTMs are nested under
             ``{rttm_out_dir}/{shard_key}/rttm/`` to mirror pipeline output layout.
@@ -260,6 +267,8 @@ class InferenceSortformerStage(ProcessingStage[AudioTask, AudioTask]):
     diar_segments_key: str = "diar_segments"
     num_speakers_key: str = "num_speakers"
     store_segments: bool = True
+    store_activity: bool = False
+    activity_key: str = "speech_activity"
     rttm_out_dir: str | None = None
     chunk_len: int | None = None
     chunk_right_context: int | None = None
@@ -293,7 +302,12 @@ class InferenceSortformerStage(ProcessingStage[AudioTask, AudioTask]):
         ):
             msg = "Sortformer TensorRT requires engine, config, and runtime module paths"
             raise ValueError(msg)
+        if self.store_activity and self.backend == "tensorrt":
+            msg = "store_activity is not supported with the Sortformer TensorRT backend"
+            raise ValueError(msg)
         self._tensorrt_model = None
+        self._activity: list[np.ndarray] = []
+        self._original_forward = None
 
     def setup_on_node(
         self, _node_info: NodeInfo | None = None, _worker_metadata: WorkerMetadata | None = None
@@ -328,6 +342,7 @@ class InferenceSortformerStage(ProcessingStage[AudioTask, AudioTask]):
             self.diar_model.eval()
             self._configure_streaming()
             self._enable_bounded_nemo_stft()
+            self._enable_activity_capture()
             self._compile_encoder()
             return
 
@@ -350,12 +365,16 @@ class InferenceSortformerStage(ProcessingStage[AudioTask, AudioTask]):
         self.diar_model.eval()
         self._configure_streaming()
         self._enable_bounded_nemo_stft()
+        self._enable_activity_capture()
         self._compile_encoder()
 
     def teardown(self) -> None:
         if self._tensorrt_model is not None:
             self._tensorrt_model.close()
             self._tensorrt_model = None
+        if self.diar_model is not None and self._original_forward is not None:
+            self.diar_model.forward = self._original_forward
+            self._original_forward = None
         if self.diar_model is not None and hasattr(self.diar_model, "_curator_original_process_signal"):
             self.diar_model.process_signal = self.diar_model._curator_original_process_signal
             del self.diar_model._curator_original_process_signal
@@ -396,6 +415,43 @@ class InferenceSortformerStage(ProcessingStage[AudioTask, AudioTask]):
         self.diar_model._curator_original_process_signal = self.diar_model.process_signal
         self.diar_model.process_signal = MethodType(_bounded_nemo_process_signal, self.diar_model)
 
+    def _enable_activity_capture(self) -> None:
+        """Keep the activity head's output of every diarization forward pass.
+
+        ``diarize()`` calls ``forward`` once per batch and keeps only the speaker probabilities.
+        The replacement asks the same pass for the activity logits as well and stores the
+        speech probability ``1 - P(silence)`` of each recording in ``self._activity``.
+        """
+        if not self.store_activity or self._original_forward is not None:
+            return
+        modules = getattr(self.diar_model, "sortformer_modules", None)
+        if getattr(modules, "activity_head", None) is None:
+            msg = "store_activity needs a Sortformer model with an activity head (e.g. nvidia/Nemotron-3-Diarization)"
+            raise ValueError(msg)
+        import torch
+
+        original = self.diar_model.forward
+        captured = self._activity
+        # Output frames of a recording of ``samples`` samples, as ``forward`` counts them.
+        hop = getattr(getattr(getattr(self.diar_model, "preprocessor", None), "featurizer", None), "hop_length", None)
+        factor = getattr(self.diar_model, "output_subsampling_factor", None)
+        exact = isinstance(hop, int) and isinstance(factor, int) and hop > 0 and factor > 0
+
+        def forward_with_activity(audio_signal: torch.Tensor, audio_signal_length: torch.Tensor) -> torch.Tensor:
+            preds, _, activity_logits = original(
+                audio_signal=audio_signal, audio_signal_length=audio_signal_length, return_logits=True
+            )
+            speech = (1.0 - torch.softmax(activity_logits.float(), dim=-1)[..., 0]).cpu().numpy()
+            longest = int(audio_signal_length.max())
+            for row, samples in zip(speech, audio_signal_length.tolist(), strict=True):
+                # Shorter recordings of a batch are padded: keep the frames of the recording itself.
+                frames = (samples // hop + factor - 1) // factor if exact else round(len(row) * samples / longest)
+                captured.append(row[: min(len(row), frames)].astype("float32"))
+            return preds
+
+        self._original_forward = original
+        self.diar_model.forward = forward_with_activity
+
     def inputs(self) -> tuple[list[str], list[str]]:
         return ["data"], []
 
@@ -403,6 +459,8 @@ class InferenceSortformerStage(ProcessingStage[AudioTask, AudioTask]):
         out = [self.num_speakers_key]
         if self.store_segments:
             out.append(self.diar_segments_key)
+        if self.store_activity:
+            out.append(self.activity_key)
         return ["data"], out
 
     def num_workers(self) -> int | None:
@@ -413,8 +471,10 @@ class InferenceSortformerStage(ProcessingStage[AudioTask, AudioTask]):
     ) -> list[list[dict[str, Any]]]:
         """Run Sortformer diarization on a list of audio inputs.
 
-        Accepts either file paths or numpy arrays (with sample_rate).
+        Accepts either file paths or numpy arrays (with sample_rate). With ``store_activity``
+        the speech probabilities of the same recordings are left in ``self._activity``.
         """
+        self._activity.clear()
         kwargs: dict[str, Any] = {"audio": audio, "batch_size": self.inference_batch_size}
         if sample_rate is not None:
             kwargs["sample_rate"] = sample_rate
@@ -429,13 +489,21 @@ class InferenceSortformerStage(ProcessingStage[AudioTask, AudioTask]):
             dtype = torch.float16 if self.precision == "fp16" else torch.bfloat16
             with torch.autocast(device_type="cuda", dtype=dtype):
                 predicted_segments = self.diar_model.diarize(**kwargs)
+        if self.store_activity and len(self._activity) != len(predicted_segments):
+            msg = (
+                f"Sortformer: {len(self._activity)} activity outputs for {len(predicted_segments)} recordings; "
+                "the diarization forward pass did not go through the activity capture"
+            )
+            raise RuntimeError(msg)
         return [_parse_sortformer_segments(segs) for segs in predicted_segments]
 
-    def _apply_results(self, task: AudioTask, segments: list[dict[str, Any]]) -> None:
-        """Write diarization results into *task.data*."""
+    def _apply_results(self, task: AudioTask, segments: list[dict[str, Any]], index: int = 0) -> None:
+        """Write diarization results into *task.data*; ``index`` is the recording's place in the last ``_diarize``."""
         task.data[self.num_speakers_key] = len({seg["speaker"] for seg in segments})
         if self.store_segments:
             task.data[self.diar_segments_key] = segments
+        if self.store_activity:
+            task.data[self.activity_key] = self._activity[index]
 
     def _session_name(self, task: AudioTask) -> str:
         """RTTM session/name key: explicit session_name, else the audio basename, else task_id.
@@ -542,8 +610,9 @@ class InferenceSortformerStage(ProcessingStage[AudioTask, AudioTask]):
             paths = [t.data[self.filepath_key] for t in to_process]
             all_segments = self._diarize(paths)
 
-        for task, segments in zip(to_process, all_segments, strict=True):
-            self._apply_results(task, segments)
+        for index, (task, segments) in enumerate(zip(to_process, all_segments, strict=True)):
+            self._apply_results(task, segments, index)
+        self._activity.clear()
 
         # Write RTTM files after all GPU results are applied (batch disk I/O)
         if self.rttm_out_dir is not None:

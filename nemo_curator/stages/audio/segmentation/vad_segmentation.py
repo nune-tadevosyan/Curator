@@ -171,6 +171,18 @@ class VADSegmentationStage(ProcessingStage[AudioTask, AudioTask]):
         sentence_in_speech_cost: Cost of such a cut; negative: cut only in VAD silences.
         sentence_language: Language code of the recordings, for sentence-end marks specific
             to one language (Greek ``;``, Armenian ``:``). ``None``: shared marks only.
+        sentence_speakers: With ``sentence_max_duration_sec``: also use the speaker diarization
+            of the recording. A silence between two different speakers is a free cut, and a
+            silence in which the diarizer still hears a speaker costs more (see
+            ``sentence_chunking``). Needs ``task.data[diar_segments_key]``: run
+            ``InferenceSortformerStage`` before this stage.
+        sentence_speaker_window_sec: Seconds on each side of a silence in which the speakers
+            are read.
+        sentence_speaker_active_cost: Cost added to a cut in a silence where a speaker is active.
+        sentence_speaker_change_cost: Cost of a cut in a silence between two different speakers,
+            used where it is below the cost the punctuation gives. Negative: not used.
+        sentence_speaker_min_turn_sec: Speaker segments shorter than this do not count as a
+            change of speaker.
         words_key: Task data key holding ``[word, start, end]`` triples.
         planner_max_duration_sec: When set, chunks are planned from the Silero frame
             probabilities and the speaker diarization of the whole recording (see
@@ -186,6 +198,13 @@ class VADSegmentationStage(ProcessingStage[AudioTask, AudioTask]):
             ``planner_max_duration_sec``.
         planner_min_duration_sec: Shortest chunk where the audio allows; default 0.4 of
             ``planner_max_duration_sec``.
+        planner_min_pause_sec: Shortest pause the planner may cut in; default 0.15 s.
+        speech_probability_key: Task data key holding the speech probability of every frame of
+            the whole recording (equal frames from the first sample to the last). When set,
+            these probabilities take the place of Silero for every chunking rule and Silero is
+            not loaded. ``InferenceSortformerStage(store_activity=True)`` writes the activity
+            head of a Sortformer model that has one to ``"speech_activity"``. Not supported
+            with the TensorRT backend.
         diar_segments_key: Task data key holding the diarization segments (dicts with
             ``start``, ``end``, ``speaker``).
         backend: Silero inference backend. ``"torch"`` uses TorchScript,
@@ -218,10 +237,17 @@ class VADSegmentationStage(ProcessingStage[AudioTask, AudioTask]):
     sentence_min_word_gap_sec: float = 0.16
     sentence_in_speech_cost: float = Costs.in_speech
     sentence_language: str | None = None
+    sentence_speakers: bool = False
+    sentence_speaker_window_sec: float = 0.5
+    sentence_speaker_active_cost: float = Costs.speaker_active
+    sentence_speaker_change_cost: float = Costs.speaker_change
+    sentence_speaker_min_turn_sec: float = 0.0
     words_key: str = "word_timestamps"
     planner_max_duration_sec: float | None = None
     planner_target_duration_sec: float | None = None
     planner_min_duration_sec: float | None = None
+    planner_min_pause_sec: float | None = None
+    speech_probability_key: str | None = None
     diar_segments_key: str = "diar_segments"
     backend: Literal["torch", "onnx", "tensorrt"] = "torch"
     tensorrt_engine_path: str | None = None
@@ -263,6 +289,12 @@ class VADSegmentationStage(ProcessingStage[AudioTask, AudioTask]):
             if self.merge_max_duration_sec is not None:
                 msg = "sentence_max_duration_sec and merge_max_duration_sec are two chunking rules; set one"
                 raise ValueError(msg)
+        elif self.sentence_speakers:
+            msg = "sentence_speakers requires sentence_max_duration_sec"
+            raise ValueError(msg)
+        if self.speech_probability_key is not None and self.backend == "tensorrt":
+            msg = "speech_probability_key is not supported with the Silero TensorRT backend"
+            raise ValueError(msg)
         self._planner_config = None
         if self.planner_max_duration_sec is not None:
             if self.merge_max_duration_sec is not None or self.sentence_max_duration_sec is not None:
@@ -281,6 +313,10 @@ class VADSegmentationStage(ProcessingStage[AudioTask, AudioTask]):
                 max_sec=longest,
                 merge_below_sec=0.0,
             )
+            if self.planner_min_pause_sec is not None:
+                self._planner_config = dataclasses.replace(
+                    self._planner_config, min_pause_sec=self.planner_min_pause_sec
+                )
             self._planner_config.validate()
         self._vad_model = None
         self._device = None
@@ -318,7 +354,7 @@ class VADSegmentationStage(ProcessingStage[AudioTask, AudioTask]):
             raise RuntimeError(msg)
 
     def _initialize_model(self) -> None:
-        if self._vad_model is not None:
+        if self._vad_model is not None or self.speech_probability_key is not None:
             return
         self._check_gpu_availability(self._resources.gpus)
         if self.backend == "tensorrt" and self._resources.gpus <= 0:
@@ -381,6 +417,7 @@ class VADSegmentationStage(ProcessingStage[AudioTask, AudioTask]):
                 self.waveform_key,
                 self.sample_rate_key,
                 self.words_key,
+                self.speech_probability_key,
                 "start_ms",
                 "end_ms",
                 "segment_num",
@@ -449,6 +486,8 @@ class VADSegmentationStage(ProcessingStage[AudioTask, AudioTask]):
         task.data["read_error"] = True
         task.data.pop(self.waveform_key, None)
         task.data.pop(self.words_key, None)
+        if self.speech_probability_key is not None:
+            task.data.pop(self.speech_probability_key, None)
         return task
 
     def _require_words(self, task: AudioTask) -> None:
@@ -462,12 +501,31 @@ class VADSegmentationStage(ProcessingStage[AudioTask, AudioTask]):
 
     def _require_diarization(self, task: AudioTask) -> None:
         """Fail the run, rather than mark the recording unreadable, when the diarization stage was left out."""
-        if self._planner_config is not None and task.data.get(self.diar_segments_key) is None:
+        rule = "planner_max_duration_sec" if self._planner_config is not None else "sentence_speakers"
+        if (self._planner_config is not None or self.sentence_speakers) and task.data.get(
+            self.diar_segments_key
+        ) is None:
             msg = (
-                f"planner_max_duration_sec is set but task {task.task_id} has no '{self.diar_segments_key}': "
+                f"{rule} is set but task {task.task_id} has no '{self.diar_segments_key}': "
                 "run InferenceSortformerStage before VADSegmentationStage"
             )
             raise ValueError(msg)
+        if self.speech_probability_key is not None and task.data.get(self.speech_probability_key) is None:
+            msg = (
+                f"speech_probability_key is set but task {task.task_id} has no '{self.speech_probability_key}': "
+                "run InferenceSortformerStage(store_activity=True) before VADSegmentationStage"
+            )
+            raise ValueError(msg)
+
+    def _diarization(self, task: AudioTask) -> list[tuple[float, float, str]]:
+        return [
+            (float(segment["start"]), float(segment["end"]), str(segment.get("speaker", "")))
+            for segment in task.data[self.diar_segments_key]
+        ]
+
+    def _stored_probabilities(self, task: AudioTask) -> np.ndarray:
+        """The speech probabilities another stage stored for the whole recording."""
+        return np.asarray(task.data[self.speech_probability_key], dtype=np.float32).reshape(-1)
 
     def _frame_probabilities(self, vad_waveform: torch.Tensor, vad_sample_rate: int) -> np.ndarray:
         """Silero speech probability per 32 ms frame of one mono recording."""
@@ -487,19 +545,21 @@ class VADSegmentationStage(ProcessingStage[AudioTask, AudioTask]):
         self, task: AudioTask, waveform: torch.Tensor, sample_rate: int
     ) -> list[dict[str, float]]:
         """Speech chunks of one recording from its frame probabilities and its diarization."""
-        vad_waveform, vad_sample_rate = self._prepare_vad_waveform(waveform, sample_rate)
-        probabilities = self._frame_probabilities(vad_waveform, vad_sample_rate)
-        diarization = [
-            (float(segment["start"]), float(segment["end"]), str(segment.get("speaker", "")))
-            for segment in task.data[self.diar_segments_key]
-        ]
+        duration = waveform.shape[-1] / sample_rate
+        if self.speech_probability_key is not None:
+            probabilities = self._stored_probabilities(task)
+            frame_sec = duration / max(1, len(probabilities))
+        else:
+            vad_waveform, vad_sample_rate = self._prepare_vad_waveform(waveform, sample_rate)
+            probabilities = self._frame_probabilities(vad_waveform, vad_sample_rate)
+            frame_sec = _SILERO_FRAME_SEC
+        diarization = self._diarization(task)
         config = self._planner_config
         heard = float(np.mean(probabilities >= config.vad_onset)) if len(probabilities) else 0.0
         if not diarization and heard > _NO_DIARIZATION_SPEECH_FRACTION:
             # The diarizer heard nobody but the VAD hears speech: keep everything rather than skip it.
             config = dataclasses.replace(config, skip_min_sec=math.inf)
-        duration = waveform.shape[-1] / sample_rate
-        chunks = plan_longform_cuts(probabilities, _SILERO_FRAME_SEC, diarization, duration, config)
+        chunks = plan_longform_cuts(probabilities, frame_sec, diarization, duration, config)
         return [{"start": chunk.start, "end": chunk.end} for chunk in chunks if chunk.kind == SPEECH]
 
     def _emit_segments(
@@ -524,11 +584,20 @@ class VADSegmentationStage(ProcessingStage[AudioTask, AudioTask]):
                 task.data[self.words_key],
                 self.sentence_max_duration_sec,
                 pause_padding=2 * self.speech_pad_ms / 1000,
-                costs=Costs(in_speech=self.sentence_in_speech_cost),
+                costs=Costs(
+                    in_speech=self.sentence_in_speech_cost,
+                    speaker_active=self.sentence_speaker_active_cost,
+                    speaker_change=self.sentence_speaker_change_cost,
+                ),
                 min_word_gap=self.sentence_min_word_gap_sec,
                 language=self.sentence_language,
+                diarization=self._diarization(task) if self.sentence_speakers else None,
+                speaker_window=self.sentence_speaker_window_sec,
+                speaker_min_turn=self.sentence_speaker_min_turn_sec,
             )
         task.data.pop(self.words_key, None)
+        if self.speech_probability_key is not None:
+            task.data.pop(self.speech_probability_key, None)
         if not segments:
             logger.warning("No speech segments detected by VAD")
             if self.nested:
@@ -580,7 +649,7 @@ class VADSegmentationStage(ProcessingStage[AudioTask, AudioTask]):
         """
         if self.backend == "tensorrt":
             return self.process_batch([task])
-        if self._vad_model is None:
+        if self._vad_model is None and self.speech_probability_key is None:
             msg = "VAD model failed to initialize. Cannot process audio."
             raise RuntimeError(msg)
 
@@ -599,6 +668,10 @@ class VADSegmentationStage(ProcessingStage[AudioTask, AudioTask]):
         try:
             if self._planner_config is not None:
                 segments = self._plan_with_diarization(task, waveform, sample_rate)
+            elif self.speech_probability_key is not None:
+                segments = self._segments_from_probabilities(
+                    self._stored_probabilities(task), waveform.shape[-1] / sample_rate
+                )
             else:
                 segments = self._get_vad_segments(waveform, sample_rate)
             return self._emit_segments(task, waveform, sample_rate, segments)
@@ -685,6 +758,32 @@ class VADSegmentationStage(ProcessingStage[AudioTask, AudioTask]):
         if self._device is not None and waveform.device != self._device:
             waveform = waveform.to(self._device)
         return waveform, sample_rate
+
+    def _segments_from_probabilities(self, probabilities: np.ndarray, duration: float) -> list[dict[str, float]]:
+        """Speech segments from stored frame probabilities, with the settings and the routine used for Silero.
+
+        The probabilities are read on Silero's grid (32 ms frames at 16 kHz) by linear
+        interpolation, so thresholds, minimum silence and padding mean the same as with Silero.
+        """
+        rate = SILERO_TARGET_RATE
+        sample_count = round(duration * rate)
+        frame_count = math.ceil(sample_count / (rate * _SILERO_FRAME_SEC))
+        if not frame_count or not len(probabilities):
+            return []
+        source = (np.arange(len(probabilities)) + 0.5) * (duration / len(probabilities))
+        grid = (np.arange(frame_count) + 0.5) * _SILERO_FRAME_SEC
+        on_grid = torch.from_numpy(np.interp(grid, source, probabilities).astype(np.float32))
+        timestamps = get_speech_timestamps(
+            torch.zeros(1).expand(sample_count),  # only its length is used
+            _PrecomputedProbabilityModel(on_grid),
+            sampling_rate=rate,
+            threshold=self.threshold,
+            min_speech_duration_ms=self.min_duration_sec * 1000,
+            max_speech_duration_s=self.max_duration_sec,
+            min_silence_duration_ms=self.min_interval_ms,
+            speech_pad_ms=self.speech_pad_ms,
+        )
+        return [{"start": timestamp["start"] / rate, "end": timestamp["end"] / rate} for timestamp in timestamps]
 
     def _get_vad_segments(self, waveform: torch.Tensor, sample_rate: int) -> list[dict[str, float]]:
         """Get speech segments using VAD."""

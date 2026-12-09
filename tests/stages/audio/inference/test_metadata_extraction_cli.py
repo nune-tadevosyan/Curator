@@ -174,3 +174,35 @@ def test_longform_chunking_unset_changes_nothing() -> None:
     args = _parse("--sortformer_model", "sortformer.nemo")
     assert _MODULE.resolve_longform_chunking(args, ["hi"]) is None
     assert args.sortformer_model == "sortformer.nemo"
+
+
+_ACTIVITY_AND_SPEAKERS = (*_BOTH_RULES, "--vad_speech_source", "activity", "--vad_sentence_speakers")
+
+
+def test_activity_head_and_speakers_keep_the_diarization_stage_for_both_rules() -> None:
+    from nemo_curator.stages.audio.inference.word_timestamps import WordTimestampsStage
+
+    stages = _MODULE._build_stages(_parse(*_ACTIVITY_AND_SPEAKERS, "--sortformer_chunk_len", "340"), ["en"])
+    diar = next(stage for stage in stages if isinstance(stage, InferenceSortformerStage))
+    assert diar.store_activity
+    assert diar.chunk_len == 340
+    assert any(isinstance(stage, WordTimestampsStage) for stage in stages)
+    vad = next(stage for stage in stages if isinstance(stage, VADSegmentationStage))
+    assert vad.sentence_max_duration_sec == 40.0
+    assert vad.sentence_speakers
+    assert vad.speech_probability_key == "speech_activity"
+
+    stages = _MODULE._build_stages(_parse(*_ACTIVITY_AND_SPEAKERS), ["hi"])
+    assert next(stage for stage in stages if isinstance(stage, InferenceSortformerStage)).store_activity
+    assert not any(isinstance(stage, WordTimestampsStage) for stage in stages)
+    vad = next(stage for stage in stages if isinstance(stage, VADSegmentationStage))
+    assert vad.planner_max_duration_sec == 40.0
+    assert not vad.sentence_speakers
+    assert vad.speech_probability_key == "speech_activity"
+
+
+def test_activity_head_and_speakers_need_the_diarization_model() -> None:
+    with pytest.raises(ValueError, match="--vad_speech_source activity requires"):
+        _MODULE._build_stages(_parse("--vad_speech_source", "activity"), None)
+    with pytest.raises(ValueError, match="--vad_sentence_speakers requires"):
+        _MODULE._build_stages(_parse("--vad_sentence_speakers"), None)
