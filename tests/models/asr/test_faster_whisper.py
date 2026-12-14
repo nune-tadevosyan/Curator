@@ -226,14 +226,16 @@ def test_adapter_calls_reference_transcribe_contract_sequentially_per_audio() ->
 @pytest.mark.parametrize(
     ("seconds", "seconds_after_vad", "adapter_kwargs", "expected_calls"),
     [
-        (30.0, 30.0, {}, [True]),
+        (30.0 - 1 / 16_000, 30.0 - 1 / 16_000, {}, [True]),
+        (30.0, 30.0, {}, [False]),
+        (30.0, 27.0, {}, [False]),
         (30.0 + 1 / 16_000, 30.0 + 1 / 16_000, {}, [False]),
         (40.0, 25.0, {}, [False, True]),
         (40.0, 40.0, {"without_timestamps": True}, [True]),
         (5.0, 5.0, {"timestamps_min_duration_s": 0.0}, [False]),
     ],
 )
-def test_adapter_uses_timestamps_only_above_the_configured_speech_duration(
+def test_adapter_uses_timestamps_from_the_configured_speech_duration(
     seconds: float, seconds_after_vad: float, adapter_kwargs: dict[str, object], expected_calls: list[bool]
 ) -> None:
     adapter = FasterWhisperASR(**adapter_kwargs)
